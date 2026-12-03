@@ -90,6 +90,26 @@ namespace IwoBridge.Core.Tests
         }
 
         [Fact]
+        public async Task StoreLimitInBatch_CountsConfirmedRowsAndStopsBeforeNextBatch()
+        {
+            var storeError = new InvalidOperationException("ErrorTooManyObjectsOpened");
+            var deleter = new FakeDeleter(_ => new[]
+            {
+                DeleteResult.Removed(),
+                DeleteResult.Failed("ErrorTooManyObjectsOpened", storeError),
+                DeleteResult.AlreadyAbsent(),
+            });
+
+            BatchDeleteOutcome outcome = await new CleanupExecutor(batchSize: 3).DeleteAllAsync(
+                Ids(7), deleter, TargetDeleteMode.MoveToDeletedItems, snapshotIsAuthoritative: true, CancellationToken.None);
+
+            Assert.False(outcome.ReachedEnd);
+            Assert.Equal(2, outcome.RemovedCount);
+            Assert.Same(storeError, outcome.Exception);
+            Assert.Single(deleter.BatchSizes);
+        }
+
+        [Fact]
         public async Task ResultCountMismatch_Stops()
         {
             int batch = 0;

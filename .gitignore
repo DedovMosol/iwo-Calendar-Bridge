@@ -4,15 +4,38 @@ obj/
 .vs/
 *.user
 
-# Данные организации и секреты — только локально, не коммитятся
-config/connection.json
-config/*.local.json
+# Рабочие настройки и секреты — только локально.
+/config/*
+!/config/connection.example.json
 secrets/
+.env
+.env.*
+*.pfx
+*.p12
+*.key
+/.claude/
+/CLAUDE.local.md
 
-# Локальные артефакты прогонов. Манифесты удаляемого содержат темы событий — только локально (PRIVACY.md).
+# Журналы, выгрузки Exchange и данные Outlook — только локально (docs/PRIVACY.md).
+logs/
 *.log
+*.log.*
+history*.jsonl
+ews-sessions-*.txt
+exchange-application-*.txt
+Exchange-Calendar-Health-*.txt
+*.evt
+*.evtx
+*.etl
+*.dmp
+*.pst
+*.ost
+*.msg
+*.eml
 manifests/
+cleanup-*.csv
 TestResults/
+*.trx
 
 # Готовые сборки (build\package.ps1)
 artifacts/

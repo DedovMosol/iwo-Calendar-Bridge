@@ -80,7 +80,20 @@ namespace IwoBridge.App.Tests
             File.WriteAllText(path, "{\"source\":\"ews\",\"daysBack\":3,\"daysForward\":4}");
             CopySettings old = CopySettingsFile.Load(path);
             Assert.False(old.AllTime);
+            Assert.False(old.ToOutlook);
+            Assert.Null(old.OutlookTargetKey);
             Assert.Equal((new DateTime(2026, 10, 3), new DateTime(2026, 10, 10)), old.Window(new DateTime(2026, 10, 6)));
+        }
+
+        [Fact]
+        public void CopySettings_OutlookDestinationAndFolderAreRestored()
+        {
+            string path = Path.Combine(_directory, "copy.json");
+            CopySettingsFile.Save(path, new CopySettings(toOutlook: true, outlookCalendarKey: "source-folder", outlookTargetKey: "target-folder"));
+            CopySettings copy = CopySettingsFile.Load(path);
+            Assert.True(copy.ToOutlook);
+            Assert.Equal("source-folder", copy.OutlookCalendarKey);
+            Assert.Equal("target-folder", copy.OutlookTargetKey);
         }
 
         [Fact]

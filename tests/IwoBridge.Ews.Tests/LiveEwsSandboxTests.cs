@@ -63,8 +63,11 @@ namespace IwoBridge.Ews.Tests
 
                         byte[] png = Convert.FromBase64String(
                             "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==");
+                        string imageHex = BitConverter.ToString(png).Replace("-", string.Empty);
+                        const string boldText = @"႐?ၷ?ႂ?ႉ?႐?";
                         byte[] rtf = Encoding.ASCII.GetBytes(
-                            @"{\rtf1\ansi\ansicpg1251\deff0{\fonttbl{\f0\fswiss\fcharset204 Arial;}}\f0\fs20 текст{\pict\wmetafile8\picw1\pich1 0100}}");
+                            @"{\rtf1\ansi\ansicpg1251\deff0{\fonttbl{\f0\fswiss\fcharset204 Arial;}}\f0\fs20\uc1"
+                            + @"{\b " + boldText + @"}{\pict\pngblip\picw1\pich1 " + imageHex + "}}");
 
                         var series = new SourceItem(
                             "live-clip-1990",
@@ -102,16 +105,19 @@ namespace IwoBridge.Ews.Tests
                         Assert.Equal(firstInMonth, got.Recurrence!.StartDate);
                         Assert.NotEqual(originLocal.Date, got.Recurrence.StartDate);
                         Assert.Equal(firstUtc, got.StartUtc);
-                        Assert.Equal(firstUtc, got.StartUtc);
                         Assert.True(got.Recurrence.NeverEnds);
                         SourceException changed = Assert.Single(got.Exceptions, e => !e.IsDeleted);
                         Assert.Equal("Актовый зал", changed.Location);
                         Assert.NotNull(got.RtfCompressed);
+                        Assert.True(MapiRtf.TryGetDocument(got.RtfCompressed!, out byte[] savedRtf));
+                        Assert.True(MapiRtf.HasPicture(savedRtf));
+                        Assert.Matches(@"\\b(?:1)?(?=[^a-zA-Z0-9]|$)", Encoding.ASCII.GetString(savedRtf));
                         Assert.Contains("текст", got.Body);
                         var files = await target.WrittenCopies.LoadAttachmentsAsync(got, ct);
                         AttachmentContent pixel = Assert.Single(files);
                         Assert.Equal("pixel.png", pixel.Name);
                         Assert.Equal("live-pixel", pixel.ContentId);
+                        Assert.Equal(png, pixel.Content);
 
                         int before = await CountInViewAsync(target, folder, from.AddDays(-400), from, ct);
                         int inside = await CountInViewAsync(target, folder, from, to, ct);

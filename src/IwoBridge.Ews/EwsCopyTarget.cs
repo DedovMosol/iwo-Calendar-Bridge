@@ -4,6 +4,7 @@ using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Exchange.WebServices.Data;
+using IwoBridge.Core.Errors;
 using IwoBridge.Core.Model;
 using IwoBridge.Core.Reading;
 using IwoBridge.Core.Sync;
@@ -33,10 +34,8 @@ namespace IwoBridge.Ews
             AppointmentSchema.End,
             AppointmentSchema.AppointmentType,
             BridgeExtendedProperties.SourceId,
-            BridgeExtendedProperties.ContentHash);
-
-        /// <summary>Отпечаток недописанной копии: ни с одним событием не совпадает.</summary>
-        private const string IncompleteHash = "incomplete";
+            BridgeExtendedProperties.ContentHash,
+            BridgeExtendedProperties.SourceFolder);
 
         /// <summary>Тот же потолок, что у <see cref="EwsCalendarGateway"/>: иначе CalendarView молча обрезает ответ.</summary>
         private const int OccurrenceViewLimit = 1000;
@@ -61,7 +60,9 @@ namespace IwoBridge.Ews
         public async Task<IReadOnlyList<BridgeCopy>> ReadCopiesAsync(CancellationToken cancellationToken)
         {
             var found = new List<(string Id, string SourceId, bool IsMaster, DateTime Start, DateTime End, string? Hash, string? Subject)>();
-            IReadOnlyList<Appointment> copies = await ListAsync(new SearchFilter.Exists(BridgeExtendedProperties.SourceId), cancellationToken).ConfigureAwait(false);
+            IReadOnlyList<Appointment> copies = await ListAsync(new SearchFilter.SearchFilterCollection(LogicalOperator.And,
+                new SearchFilter.Exists(BridgeExtendedProperties.SourceId),
+                new SearchFilter.Not(new SearchFilter.Exists(BridgeExtendedProperties.SourceFolder))), cancellationToken).ConfigureAwait(false);
             foreach (Appointment appointment in copies)
             {
                 if (appointment.TryGetProperty(BridgeExtendedProperties.SourceId, out object source) && source is string sourceId && sourceId.Length > 0
@@ -96,8 +97,9 @@ namespace IwoBridge.Ews
         public async Task<IReadOnlyList<OwnEvent>> ReadOwnEventsAsync(DateTime windowStartUtc, DateTime windowEndUtc, CancellationToken cancellationToken)
         {
             // Без метки моста: события человека. Серии — все (их первое повторение может быть задолго до периода).
-            IReadOnlyList<Appointment> own = await ListAsync(
-                new SearchFilter.Not(new SearchFilter.Exists(BridgeExtendedProperties.SourceId)), cancellationToken).ConfigureAwait(false);
+            IReadOnlyList<Appointment> own = await ListAsync(new SearchFilter.SearchFilterCollection(LogicalOperator.Or,
+                new SearchFilter.Not(new SearchFilter.Exists(BridgeExtendedProperties.SourceId)),
+                new SearchFilter.Exists(BridgeExtendedProperties.SourceFolder)), cancellationToken).ConfigureAwait(false);
             var result = new List<OwnEvent>();
             foreach (Appointment appointment in own)
             {
@@ -160,45 +162,62 @@ namespace IwoBridge.Ews
                 throw new ArgumentNullException(nameof(occurrenceAttachments));
             }
 
-            RecurrenceClip.Write? clip = RecurrenceClip.ForWrite(item, windowStartUtc, _writeZone);
+            RecurrenceClip.Write? clip = OperationStep.Run("EWS: расчёт правила серии", () => RecurrenceClip.ForWrite(item, windowStartUtc, _writeZone));
+            RequirePreservableBody(item.Body, item.RtfCompressed, item.BodyIsHtml);
+            foreach (SourceException exception in item.Exceptions)
+            {
+                if (!exception.IsDeleted && (clip == null || RecurrenceClip.IncludesException(clip, exception, _writeZone)))
+                {
+                    RequirePreservableBody(exception.DescriptionForWrite(item), exception.RtfCompressed, exception.BodyIsHtml);
+                }
+            }
+
             ItemId id = await _write.RunOnceNonIdempotentAsync(
                 service =>
                 {
                     var appointment = new Appointment(service);
-                    Fill(appointment, item, IncompleteHash, clip);
-                    appointment.Save(_calendar, SendInvitationsMode.SendToNone);
+                    OperationStep.Run("EWS: подготовка полей новой копии", () => Fill(appointment, item, BridgeCopy.IncompleteStamp, clip));
+                    OperationStep.Run("EWS CreateItem: создание копии", () => appointment.Save(_calendar, SendInvitationsMode.SendToNone));
                     return appointment.Id;
                 },
                 cancellationToken).ConfigureAwait(false);
 
+            IReadOnlyList<string> remarks;
             try
             {
                 await AddAttachmentsAsync(id, attachments, cancellationToken).ConfigureAwait(false);
-                await WriteBodyAsync(id, item.Body, item.RtfCompressed, cancellationToken).ConfigureAwait(false);
-                IReadOnlyList<string> remarks = item.Recurrence != null && item.Exceptions.Count > 0
-                    ? await ApplyExceptionsAsync(id, item, clip, occurrenceAttachments, cancellationToken).ConfigureAwait(false)
+                await WriteBodyAsync(id, item.Body, item.RtfCompressed, item.BodyIsHtml, cancellationToken).ConfigureAwait(false);
+                remarks = item.Recurrence != null && item.Exceptions.Count > 0
+                    ? await OperationStep.RunAsync("EWS: запись исключений серии",
+                        () => ApplyExceptionsAsync(id, item, clip, occurrenceAttachments, cancellationToken)).ConfigureAwait(false)
                     : Array.Empty<string>();
-                await StampAsync(id, item.ContentHash, cancellationToken).ConfigureAwait(false);
-                return remarks;
             }
             catch (Exception)
             {
-                await _write.RunAsync(service => Discard(service, id), CancellationToken.None).ConfigureAwait(false);
+                await DiscardAsync(id).ConfigureAwait(false);
                 throw;
             }
+
+            // Потеря ответа на последнюю метку не означает, что она не записалась. Содержимое уже сохранено:
+            // не удаляем ни эту копию, ни прежнюю. Новый предпросмотр сверит фактическую метку.
+            await StampAsync(id, item.ContentHash, cancellationToken).ConfigureAwait(false);
+            return remarks;
         }
 
-        /// <summary>Удалить недописанную копию (свою, только что созданную) — без «Удалённых»; сбой удаления не маскирует исходный.</summary>
-        private static void Discard(ExchangeService service, ItemId id)
+        /// <summary>Удалить только что созданную копию; сбой запроса или закрытие канала не подменяют основную ошибку.</summary>
+        private async Task DiscardAsync(ItemId id)
         {
             try
             {
-                service.DeleteItems(new[] { id }, DeleteMode.HardDelete, SendCancellationsMode.SendToNone, AffectedTaskOccurrence.AllOccurrences);
+                await _write.RunAsync(service => RequireDeleted(service.DeleteItems(
+                    new[] { id }, DeleteMode.HardDelete, SendCancellationsMode.SendToNone, AffectedTaskOccurrence.AllOccurrences)),
+                    CancellationToken.None).ConfigureAwait(false);
             }
-#pragma warning disable CA1031 // Не удалилась — у неё отпечаток «не дописано»: следующий запуск её перезапишет.
-            catch (Exception)
+#pragma warning disable CA1031 // При неудаче остаётся метка «не дописано». Новый предпросмотр перечитает копию.
+            catch (Exception ex)
 #pragma warning restore CA1031
             {
+                System.Diagnostics.Trace.TraceWarning("Откат недописанной копии EWS: " + ex.GetType().Name);
             }
         }
 
@@ -224,6 +243,8 @@ namespace IwoBridge.Ews
                 return remarks;
             }
 
+            RequirePreservableBody(item.Body, item.RtfCompressed, item.BodyIsHtml);
+
             // Сначала содержимое с отпечатком «не дописано», настоящий отпечаток — последним запросом: прервётся посередине
             // (вложения пишутся отдельно) — отпечаток не совпадёт ни с одним событием, и следующий запуск перезапишет копию.
             // Пустая строка не годится: EWS не записывает пустое значение свойства (проверено вживую).
@@ -231,14 +252,27 @@ namespace IwoBridge.Ews
             await _write.RunAsync(
                 service =>
                 {
-                    Appointment appointment = Appointment.Bind(service, id, new PropertySet(BasePropertySet.IdOnly, ItemSchema.Attachments));
-                    appointment.Attachments.Clear();
-                    Fill(appointment, item, IncompleteHash, clip: null);
-                    appointment.Update(ConflictResolutionMode.AlwaysOverwrite, SendInvitationsOrCancellationsMode.SendToNone);
+                    Appointment appointment = OperationStep.Run("EWS GetItem: чтение копии перед обновлением",
+                        () => Appointment.Bind(service, id, new PropertySet(BasePropertySet.IdOnly, ItemSchema.Attachments,
+                            BridgeExtendedProperties.SourceId)));
+                    if (!appointment.TryGetProperty(BridgeExtendedProperties.SourceId, out string sourceId)
+                        || !string.Equals(sourceId, item.SourceId, StringComparison.Ordinal))
+                    {
+                        throw new InvalidOperationException("Exchange не подтвердил метку копии. Постройте новый предпросмотр.");
+                    }
+
+                    OperationStep.Run("EWS: подготовка полей обновляемой копии", () =>
+                    {
+                        appointment.Attachments.Clear();
+                        Fill(appointment, item, BridgeCopy.IncompleteStamp, clip: null);
+                    });
+                    OperationStep.Run("EWS UpdateItem: обновление полей копии и удаление прежних вложений",
+                        () => appointment.Update(ConflictResolutionMode.AlwaysOverwrite, SendInvitationsOrCancellationsMode.SendToNone));
                 },
                 cancellationToken).ConfigureAwait(false);
+
             await AddAttachmentsAsync(id, attachments, cancellationToken).ConfigureAwait(false);
-            await WriteBodyAsync(id, item.Body, item.RtfCompressed, cancellationToken).ConfigureAwait(false);
+            await WriteBodyAsync(id, item.Body, item.RtfCompressed, item.BodyIsHtml, cancellationToken).ConfigureAwait(false);
             await StampAsync(id, item.ContentHash, cancellationToken).ConfigureAwait(false);
             return Array.Empty<string>();
         }
@@ -270,7 +304,7 @@ namespace IwoBridge.Ews
                     && response.ErrorCode != ServiceError.ErrorItemNotFound
                     && response.ErrorCode != ServiceError.ErrorCalendarOccurrenceIsDeletedFromRecurrence)
                 {
-                    throw new EwsItemErrorException(response.ErrorCode, response.ErrorMessage);
+                    throw EwsErrorMapper.ItemError(response);
                 }
             }
         }
@@ -283,14 +317,19 @@ namespace IwoBridge.Ews
                 await _write.RunOnceNonIdempotentAsync(
                     service =>
                     {
-                        Appointment appointment = Appointment.Bind(service, id, new PropertySet(BasePropertySet.IdOnly));
-                        FileAttachment file = appointment.Attachments.AddFileAttachment(attachment.Name, attachment.Content);
-                        if (attachment.ContentId != null)
+                        Appointment appointment = OperationStep.Run("EWS GetItem: чтение копии перед добавлением вложения",
+                            () => Appointment.Bind(service, id, new PropertySet(BasePropertySet.IdOnly)));
+                        OperationStep.Run("EWS: подготовка вложения", () =>
                         {
-                            file.ContentId = attachment.ContentId; // картинка внутри описания (ссылка cid:)
-                        }
+                            FileAttachment file = appointment.Attachments.AddFileAttachment(attachment.Name, attachment.Content);
+                            if (attachment.ContentId != null)
+                            {
+                                file.ContentId = attachment.ContentId; // картинка внутри описания (ссылка cid:)
+                            }
+                        });
 
-                        appointment.Update(ConflictResolutionMode.AlwaysOverwrite, SendInvitationsOrCancellationsMode.SendToNone);
+                        OperationStep.Run("EWS CreateAttachment: запись вложения (" + attachment.Content.Length + " Б)",
+                            () => appointment.Update(ConflictResolutionMode.AlwaysOverwrite, SendInvitationsOrCancellationsMode.SendToNone));
                         return true;
                     },
                     cancellationToken).ConfigureAwait(false);
@@ -303,23 +342,19 @@ namespace IwoBridge.Ews
             return _write.RunAsync(
                 service =>
                 {
-                    Appointment stamp = Appointment.Bind(service, id, new PropertySet(BasePropertySet.IdOnly));
-                    stamp.SetExtendedProperty(BridgeExtendedProperties.ContentHash, contentHash);
-                    stamp.Update(ConflictResolutionMode.AlwaysOverwrite, SendInvitationsOrCancellationsMode.SendToNone);
+                    Appointment stamp = OperationStep.Run("EWS GetItem: чтение копии перед записью отпечатка",
+                        () => Appointment.Bind(service, id, new PropertySet(BasePropertySet.IdOnly)));
+                    OperationStep.Run("EWS UpdateItem: запись итогового отпечатка", () =>
+                    {
+                        stamp.SetExtendedProperty(BridgeExtendedProperties.ContentHash, contentHash);
+                        stamp.Update(ConflictResolutionMode.AlwaysOverwrite, SendInvitationsOrCancellationsMode.SendToNone);
+                    });
                 },
                 cancellationToken);
         }
 
-
-        /// <summary>
-        /// HTML — как HTML (OWA/новые Outlook, картинки cid:). Пустой текст при RTF не пишем: Exchange 2007 из
-        /// пустого BodyType.Text собирает новое RTF и выкидывает оформление и \pict.
-        /// </summary>
-
-        /// <summary>
-        /// Описание после вложений: иначе Exchange 2007 сохраняет HTML/cid до файлов и выкидывает картинки из тела.
-        /// </summary>
-        private Task WriteBodyAsync(ItemId id, string? body, byte[]? rtfCompressed, CancellationToken cancellationToken)
+        /// <summary>Тело пишется после вложений. Пустой текст при наличии RTF не пишем: Exchange 2007 затирает оформление.</summary>
+        private Task WriteBodyAsync(ItemId id, string? body, byte[]? rtfCompressed, bool bodyIsHtml, CancellationToken cancellationToken)
         {
             if (body is null && rtfCompressed is null)
             {
@@ -329,17 +364,29 @@ namespace IwoBridge.Ews
             return _write.RunAsync(
                 service =>
                 {
-                    Appointment appointment = Appointment.Bind(service, id, new PropertySet(BasePropertySet.IdOnly));
-                    ApplyBody(appointment, body, rtfCompressed);
-                    appointment.Update(ConflictResolutionMode.AlwaysOverwrite, SendInvitationsOrCancellationsMode.SendToNone);
+                    Appointment appointment = OperationStep.Run("EWS GetItem: чтение копии перед записью описания",
+                        () => Appointment.Bind(service, id, new PropertySet(BasePropertySet.IdOnly)));
+                    OperationStep.Run("EWS: подготовка описания", () => ApplyBody(appointment, body, rtfCompressed, bodyIsHtml));
+                    string format = rtfCompressed == null ? "без RTF" : "RTF " + rtfCompressed.Length + " Б";
+                    OperationStep.Run("EWS UpdateItem: запись описания (" + format + ")",
+                        () => appointment.Update(ConflictResolutionMode.AlwaysOverwrite, SendInvitationsOrCancellationsMode.SendToNone));
                 },
                 cancellationToken);
         }
 
-        private static void ApplyBody(Appointment appointment, string? body, byte[]? rtfCompressed)
+        private static void RequirePreservableBody(string? body, byte[]? rtfCompressed, bool bodyIsHtml)
         {
-            // Календарь: текст Body (OWA/EAS) и RTF. HTML как лучшее тело встречи не пишем (MS-OXCMAIL).
-            string plain = EventBody.ToPlainText(body);
+            if (rtfCompressed == null && bodyIsHtml && !string.IsNullOrWhiteSpace(body))
+            {
+                throw new InvalidOperationException(
+                    "Источник отдал описание в HTML без RTF. Запись не начата: на Exchange 2007 нельзя подтвердить перенос оформления через текст.");
+            }
+        }
+
+        private static void ApplyBody(Appointment appointment, string? body, byte[]? rtfCompressed, bool bodyIsHtml)
+        {
+            // Календарь: текст Body (OWA/EAS) и RTF. Для явно текстового тела не трогаем угловые скобки.
+            string plain = bodyIsHtml ? EventBody.ToPlainText(body) : body ?? string.Empty;
             if (plain.Length > 0)
             {
                 appointment.Body = new MessageBody(BodyType.Text, plain);
@@ -411,9 +458,7 @@ namespace IwoBridge.Ews
         /// Исключения серии: повторение копии находится по исходному началу (у события «на весь день» — по местной дате
         /// календаря приёмника), затем удаляется или переписывается.
         ///  - Удалённого повторения в копии нет — цель достигнута.
-        ///  - Изменённого повторения в копии нет (правило серии в приёмнике не даёт такой даты) — замечание: копия
-        ///    записывается без этого изменения, человек видит его в итоге один раз. Отказ здесь не помог бы: та же серия
-        ///    пересоздавалась бы и удалялась при каждом запуске, а копия оставалась бы прежней.
+        ///  - Изменённого повторения в копии нет: серия не считается перенесённой целиком, прежнюю копию не заменяем.
         ///  - Ошибка удаления повторения (DeleteItems сообщает её в ответе) — отказ.
         /// </summary>
         private async Task<IReadOnlyList<string>> ApplyExceptionsAsync(
@@ -449,10 +494,10 @@ namespace IwoBridge.Ews
                 {
                     if (!exception.IsDeleted)
                     {
-                        remarks.Add(
-                            "изменение повторения от "
+                        throw new InvalidOperationException(
+                            "Не найдено изменённое повторение от "
                             + TimeZoneInfo.ConvertTimeFromUtc(expected, _calendarZone).ToString("dd.MM.yyyy HH:mm", System.Globalization.CultureInfo.InvariantCulture)
-                            + " не перенесено: в копии серии нет такого повторения");
+                            + ". Копия серии не подтверждена; прежняя копия не заменена.");
                     }
 
                     continue;
@@ -469,7 +514,7 @@ namespace IwoBridge.Ews
 
                 string? subject = SourceException.IfDifferent(exception.Subject, item.Subject);
                 string? location = SourceException.IfDifferent(exception.Location, item.Location);
-                string? body = SourceException.IfDifferent(exception.Body, item.Body);
+                string? body = exception.DescriptionForWrite(item);
                 await _write.RunAsync(
                     service =>
                     {
@@ -512,7 +557,7 @@ namespace IwoBridge.Ews
 
                 if (body != null || exception.RtfCompressed != null)
                 {
-                    await WriteBodyAsync(occurrenceId, body, exception.RtfCompressed, cancellationToken).ConfigureAwait(false);
+                    await WriteBodyAsync(occurrenceId, body, exception.RtfCompressed, exception.BodyIsHtml, cancellationToken).ConfigureAwait(false);
                 }
 
                 // Снять у одного повторения категории серии Exchange 2007 не даёт: удаление поля у повторения он отклоняет

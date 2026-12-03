@@ -47,7 +47,15 @@ namespace IwoBridge.Wpf.ViewModels
         public IReadOnlyList<SourceChoice> OutlookCalendars
         {
             get => _outlookCalendars;
-            private set => SetProperty(ref _outlookCalendars, value);
+            private set
+            {
+                if (SetProperty(ref _outlookCalendars, value))
+                {
+                    OutlookTargets = value.Where(c => c.OpenDestination != null).ToArray();
+                    OnPropertyChanged(nameof(OutlookTargets));
+                    RestoreOutlookTarget();
+                }
+            }
         }
 
         public SourceChoice? OutlookCalendar
@@ -75,10 +83,15 @@ namespace IwoBridge.Wpf.ViewModels
 
                     // Пустой список (Outlook закрыт) выбор не стирает: календарь найдётся при следующем «Обновить».
                     // Тот же календарь после перечитывания списка — не новый выбор: файл не перезаписывается.
-                    if (value != null && value.Key != _savedCalendarKey)
+                    if (value != null && !string.Equals(value.Key, _savedCalendarKey, StringComparison.OrdinalIgnoreCase))
                     {
                         _savedCalendar = value.Label;
                         _savedCalendarKey = value.Key;
+                        if (UseOutlookTarget && Auto.IsEnabled)
+                        {
+                            Auto.IsEnabled = false;
+                        }
+
                         SaveSettings();
                     }
                 }
@@ -140,15 +153,20 @@ namespace IwoBridge.Wpf.ViewModels
 
                 // Выбор: прежний — по идентификатору папки, затем по подписи (запомнен между запусками); иначе общий
                 // календарь, найденный когда-то по имени владельца, — заново через адресную книгу.
-                SourceChoice? chosen = calendars.FirstOrDefault(c => _savedCalendarKey != null && c.Key == _savedCalendarKey)
-                    ?? calendars.FirstOrDefault(c => c.Label == _savedCalendar);
+                bool requireExact = UseOutlookTarget && _savedCalendarKey != null;
+                SourceChoice? chosen = calendars.FirstOrDefault(c => string.Equals(c.Key, _savedCalendarKey, StringComparison.OrdinalIgnoreCase))
+                    ?? (requireExact ? null : calendars.FirstOrDefault(c => c.Label == _savedCalendar));
                 if (chosen is null && _savedOwner != null && _foundShared.Count == 0)
                 {
-                    chosen = await TryFindSharedAsync(_savedOwner).ConfigureAwait(true);
-                    if (chosen != null)
+                    SourceChoice? found = await TryFindSharedAsync(_savedOwner).ConfigureAwait(true);
+                    if (found != null)
                     {
-                        calendars = calendars.Concat(new[] { chosen }).ToArray();
+                        calendars = calendars.Concat(new[] { found }).ToArray();
                         OutlookCalendars = calendars;
+                        if (!requireExact || string.Equals(found.Key, _savedCalendarKey, StringComparison.OrdinalIgnoreCase))
+                        {
+                            chosen = found;
+                        }
                     }
                 }
 
@@ -156,7 +174,7 @@ namespace IwoBridge.Wpf.ViewModels
                 // ничего: молча копировать другой календарь в чужой ящик нельзя.
                 bool firstChoice = _savedCalendarKey is null && _savedCalendar is null && _savedOwner is null;
                 OutlookCalendar = chosen
-                    ?? (substitute || firstChoice ? calendars.FirstOrDefault(c => c.IsCurrent) ?? calendars.FirstOrDefault() : null);
+                    ?? (!requireExact && (substitute || firstChoice) ? calendars.FirstOrDefault(c => c.IsCurrent) ?? calendars.FirstOrDefault() : null);
                 if (calendars.Length == 0)
                 {
                     OutlookError = "В Outlook не найдено ни одного календаря.";

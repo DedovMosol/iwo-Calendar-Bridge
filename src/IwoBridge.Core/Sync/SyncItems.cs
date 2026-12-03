@@ -59,8 +59,11 @@ namespace IwoBridge.Core.Sync
     /// <summary>Копия, созданная мостом в календаре приёмника (несёт метку источника и отпечаток).</summary>
     public sealed class BridgeCopy
     {
+        /// <summary>Не подтверждена запись одного из шагов; такая копия не заменяет полностью записанную.</summary>
+        public const string IncompleteStamp = "incomplete";
         /// <param name="contentHash">Отпечаток при записи копии; <c>null</c> — неизвестен (копия старой версии).</param>
-        public BridgeCopy(string itemId, string sourceId, ItemKind kind, DateTime spanStartUtc, DateTime spanEndUtc, string? contentHash, string? subject = null)
+        public BridgeCopy(string itemId, string sourceId, ItemKind kind, DateTime spanStartUtc, DateTime spanEndUtc,
+            string? contentHash, string? subject = null, bool canDeleteWhenMissing = true)
         {
             if (string.IsNullOrEmpty(itemId))
             {
@@ -79,7 +82,11 @@ namespace IwoBridge.Core.Sync
             SpanEndUtc = spanEndUtc == DateTime.MaxValue ? DateTime.MaxValue : TimeMapper.ToUtc(spanEndUtc);
             ContentHash = string.IsNullOrEmpty(contentHash) ? null : contentHash;
             Subject = subject;
+            CanDeleteWhenMissing = canDeleteWhenMissing;
         }
+
+        /// <summary>Приёмник подтвердил, что эта копия принадлежит именно выбранному источнику.</summary>
+        public bool CanDeleteWhenMissing { get; }
 
         public string ItemId { get; }
 

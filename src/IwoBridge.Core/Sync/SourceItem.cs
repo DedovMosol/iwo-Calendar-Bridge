@@ -42,7 +42,9 @@ namespace IwoBridge.Core.Sync
             bool isPrivate = false,
             IEnumerable<string>? categories = null,
             byte[]? rtfCompressed = null,
-            IEnumerable<SyncAttachment>? attachments = null)
+            IEnumerable<SyncAttachment>? attachments = null,
+            bool bodyIsHtml = false,
+            bool? isAllDayOverride = null)
         {
             OriginalStartUtc = TimeMapper.ToUtc(originalStartUtc);
             IsDeleted = isDeleted;
@@ -59,9 +61,12 @@ namespace IwoBridge.Core.Sync
                 Subject = subject;
                 Location = location;
                 Body = body;
+                BodyIsHtml = bodyIsHtml;
+                IsAllDayOverride = isAllDayOverride;
                 IsPrivate = isPrivate;
                 Categories = categories is null ? null : EventCategories.Normalize(categories);
                 RtfCompressed = rtfCompressed is null || rtfCompressed.Length == 0 ? null : rtfCompressed;
+                HasAttachmentSnapshot = attachments != null;
                 Attachments = (attachments ?? Array.Empty<SyncAttachment>())
                     .OrderBy(a => a.Name, StringComparer.Ordinal)
                     .ThenBy(a => a.Length)
@@ -83,6 +88,11 @@ namespace IwoBridge.Core.Sync
 
         public string? Body { get; }
 
+        public bool BodyIsHtml { get; }
+
+        /// <summary>Если вид «весь день» изменён только для этого повторения.</summary>
+        public bool? IsAllDayOverride { get; }
+
         /// <summary>
         /// Изменённое повторение помечено «Частное» или «Конфиденциальное», хотя серия обычная: правило для личного
         /// применяется к нему отдельно (<see cref="CopyRules"/>).
@@ -103,8 +113,10 @@ namespace IwoBridge.Core.Sync
         public byte[]? RtfCompressed { get; }
 #pragma warning restore CA1819
 
-        /// <summary>Файлы этого повторения (не серии). Пусто — как у серии или нет своих. В отпечаток, только если есть.</summary>
+        /// <summary>Файлы повторения. Пустой прочитанный список очищает унаследованные вложения.</summary>
         public IReadOnlyList<SyncAttachment> Attachments { get; }
+
+        public bool HasAttachmentSnapshot { get; }
 
         /// <summary>
         /// Каноническая запись для отпечатка. Текстовые поля — с длиной впереди, отсутствие — отдельной меткой: иначе
@@ -127,6 +139,8 @@ namespace IwoBridge.Core.Sync
                   : "|categories:" + Categories.Count.ToString(CultureInfo.InvariantCulture)
                     + string.Concat(EventCategories.Ordered(Categories).Select(c => "|" + Field(c))))
               + (RtfCompressed is null ? string.Empty : "|rtf:" + MapiRtf.Fingerprint(RtfCompressed))
+              + (BodyIsHtml ? "|html" : string.Empty)
+              + (IsAllDayOverride.HasValue ? IsAllDayOverride.Value ? "|allday" : "|timed" : string.Empty)
               + (Attachments.Count == 0
                   ? string.Empty
                   : "|att:" + Attachments.Count.ToString(CultureInfo.InvariantCulture)
@@ -140,6 +154,9 @@ namespace IwoBridge.Core.Sync
         /// пустую строку — очистить. В модель и отпечаток кладутся сырые значения источника, иначе все серии
         /// с исключениями один раз пересоздались бы после обновления программы.
         /// </summary>
+        public string? DescriptionForWrite(SourceItem series) =>
+            BodyIsHtml == series.BodyIsHtml ? IfDifferent(Body, series.Body) : Body;
+
         public static string? IfDifferent(string? occurrence, string? series)
         {
             if (occurrence is null)
@@ -180,7 +197,9 @@ namespace IwoBridge.Core.Sync
             IEnumerable<SourceException>? exceptions = null,
             IEnumerable<SyncAttachment>? attachments = null,
             byte[]? rtfCompressed = null,
-            IEnumerable<string>? categories = null)
+            IEnumerable<string>? categories = null,
+            string? recurrenceTimeZoneId = null,
+            bool bodyIsHtml = false)
         {
             if (string.IsNullOrEmpty(sourceId))
             {
@@ -191,6 +210,8 @@ namespace IwoBridge.Core.Sync
             Subject = subject ?? string.Empty;
             Location = location ?? string.Empty;
             Body = body ?? string.Empty;
+            BodyIsHtml = bodyIsHtml;
+            RecurrenceTimeZoneId = recurrence == null ? null : recurrenceTimeZoneId;
             StartUtc = TimeMapper.ToUtc(startUtc);
             EndUtc = TimeMapper.ToUtc(endUtc);
             if (EndUtc < StartUtc)
@@ -232,6 +253,11 @@ namespace IwoBridge.Core.Sync
 
         public string Body { get; }
 
+        public bool BodyIsHtml { get; }
+
+        /// <summary>Пояс исходного правила Outlook, а не пояс, в котором пользователь видит время встречи.</summary>
+        public string? RecurrenceTimeZoneId { get; }
+
         /// <summary>Начало события (у серии — первого повторения).</summary>
         public DateTime StartUtc { get; }
 
@@ -266,12 +292,13 @@ namespace IwoBridge.Core.Sync
             EndUtc,
             IsAllDay,
             Busy.ToString(),
-            Recurrence?.Canonical,
-            Exceptions.Select(e => e.Canonical),
+            Recurrence is null ? null : Recurrence.Canonical + (RecurrenceTimeZoneId is null ? string.Empty : "|zone:" + RecurrenceTimeZoneId),
+            Exceptions.Select(e => e.Canonical + (Attachments.Count > 0 && e.HasAttachmentSnapshot && e.Attachments.Count == 0 ? "|att:0" : string.Empty)),
             Attachments,
             Sensitivity.ToString(),
             RtfCompressed is null ? null : MapiRtf.Fingerprint(RtfCompressed),
-            Categories).Hash;
+            Categories,
+            BodyIsHtml).Hash;
 
         /// <summary>Описание для планировщика синхронизации.</summary>
         public SourceEvent ToEvent() => new SourceEvent(SourceId, Kind, StartUtc, SpanEndUtc, ContentHash, Subject);
@@ -281,7 +308,7 @@ namespace IwoBridge.Core.Sync
         {
             return new SourceItem(
                 SourceId, Subject, Location, Body, StartUtc, EndUtc, IsAllDay, Busy, Sensitivity, Recurrence, SeriesEndUtc, exceptions,
-                Attachments, RtfCompressed, Categories);
+                Attachments, RtfCompressed, Categories, RecurrenceTimeZoneId, BodyIsHtml);
         }
 
         /// <summary>
@@ -292,7 +319,7 @@ namespace IwoBridge.Core.Sync
         {
             return new SourceItem(
                 SourceId, subject, string.Empty, string.Empty, StartUtc, EndUtc, IsAllDay, Busy, Sensitivity, Recurrence, SeriesEndUtc, exceptions,
-                Array.Empty<SyncAttachment>(), rtfCompressed: null, categories: null);
+                Array.Empty<SyncAttachment>(), recurrenceTimeZoneId: RecurrenceTimeZoneId);
         }
     }
 
@@ -353,7 +380,8 @@ namespace IwoBridge.Core.Sync
 
             return privateEvents == PrivateEvents.Skip
                 ? new SourceException(exception.OriginalStartUtc, true)
-                : new SourceException(exception.OriginalStartUtc, false, exception.StartUtc, exception.EndUtc, PrivateSubject, string.Empty, string.Empty, exception.IsPrivate);
+                : new SourceException(exception.OriginalStartUtc, false, exception.StartUtc, exception.EndUtc, PrivateSubject, string.Empty, string.Empty,
+                    exception.IsPrivate, attachments: Array.Empty<SyncAttachment>(), isAllDayOverride: exception.IsAllDayOverride);
         }
     }
 

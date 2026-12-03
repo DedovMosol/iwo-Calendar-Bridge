@@ -79,6 +79,16 @@ namespace IwoBridge.Core.Tests
         }
 
         [Fact]
+        public void LargeUnicodeBody_StreamingHashMatchesPreviousBuild()
+        {
+            string body = new string('x', 4089) + "\U0001F4C5  \r\n" + new string('Ж', 65000) + '\uD800';
+            var content = new SyncContent("Test", "Room", body, Start, Start.AddHours(1), false, "Busy", "Weekly",
+                new[] { "exception" }, new[] { new SyncAttachment("x.bin", 42, "AB") }, "Personal", "0123", new[] { "Yellow", "Blue" });
+
+            Assert.Equal("v1:407F8D67E4E59857430AFC90E15912DA6C645E082DE237C287A37180610F8A7B", content.Hash);
+        }
+
+        [Fact]
         public void Hash_FieldBoundariesUnambiguous()
         {
             Assert.NotEqual(Make(subject: "ab", location: "c").Hash, Make(subject: "a", location: "bc").Hash);

@@ -24,7 +24,6 @@ namespace IwoBridge.Ews
     {
         private readonly ExchangeService[] _services;
         private readonly RetryPolicy _retry;
-        private readonly SemaphoreSlim _gate = new SemaphoreSlim(1, 1);
         private readonly ActiveEndpoint _active;
 
         /// <param name="active">
@@ -50,11 +49,11 @@ namespace IwoBridge.Ews
         public ExchangeService Current => _services[ActiveIndex];
 
         /// <param name="retry">Повторять ли временные ошибки (проверка подключения — нет: человек ждёт ответа).</param>
-        public Task<T> RunAsync<T>(Func<ExchangeService, T> work, CancellationToken cancellationToken, bool retry = true)
+        public Task<T> RunAsync<T>(Func<ExchangeService, T> work, CancellationToken cancellationToken, bool retry = true,
+            Func<T, bool>? reportsStoreLimit = null)
         {
-            return retry
-                ? _retry.ExecuteAsync(() => RunOnceAsync(work, cancellationToken, idempotent: true), cancellationToken)
-                : RunOnceAsync(work, cancellationToken, idempotent: true);
+            Task<T> Attempt() => RunOnceAsync(work, cancellationToken, idempotent: true, reportsStoreLimit: reportsStoreLimit);
+            return retry ? _retry.ExecuteAsync(Attempt, cancellationToken) : Attempt();
         }
 
         /// <summary>
@@ -82,46 +81,61 @@ namespace IwoBridge.Ews
         /// Попытка по текущему адресу; недоступен — сразу по следующему (каждый адрес не больше одного раза за попытку).
         /// Удачный адрес становится текущим. Номер адреса меняется только под семафором — гонок нет.
         /// </summary>
-        private async Task<T> RunOnceAsync<T>(Func<ExchangeService, T> work, CancellationToken cancellationToken, bool idempotent)
+        private async Task<T> RunOnceAsync<T>(Func<ExchangeService, T> work, CancellationToken cancellationToken,
+            bool idempotent, Func<T, bool>? reportsStoreLimit = null)
         {
-            await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+            await _active.Gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+            bool attempted = false;
+            bool storeLimit = false;
+            bool recycle = false;
             try
             {
+                _active.ThrowIfUnavailable();
                 int index = _active.Index % _services.Length;
                 for (int tried = 1; ; tried++)
                 {
                     cancellationToken.ThrowIfCancellationRequested();
                     ExchangeService service = _services[index];
+                    attempted = true;
+                    T result;
                     try
                     {
-                        T result = await System.Threading.Tasks.Task.Run(() => work(service)).ConfigureAwait(false);
-                        _active.Index = index;
-                        return result;
+                        result = await Task.Run(() => work(service)).ConfigureAwait(false);
                     }
-                    catch (Exception ex) when (tried < _services.Length
-                        && !cancellationToken.IsCancellationRequested
-                        && (idempotent ? ErrorClassifier.IsUnreachable(EwsErrorMapper.MapException(ex)) : EwsErrorMapper.IsNotSent(ex)))
+                    catch (Exception ex)
                     {
+                        OperationErrorKind kind = EwsErrorMapper.MapException(ex);
+                        storeLimit = kind == OperationErrorKind.StoreResourceLimit;
+                        recycle = kind == OperationErrorKind.ServerInternalError;
+                        if (storeLimit || recycle || tried == _services.Length || cancellationToken.IsCancellationRequested
+                            || !(idempotent ? ErrorClassifier.IsUnreachable(kind) : EwsErrorMapper.IsNotSent(ex)))
+                        {
+                            throw;
+                        }
+
                         index = (index + 1) % _services.Length;
+                        continue;
                     }
+
+                    _active.Index = index;
+                    storeLimit = reportsStoreLimit?.Invoke(result) == true;
+                    return result;
                 }
             }
             finally
             {
-                _gate.Release();
+                try
+                {
+                    if (attempted)
+                    {
+                        _active.RequestFinished(storeLimit, recycle);
+                    }
+                }
+                finally
+                {
+                    _active.Gate.Release();
+                }
             }
-        }
-    }
-
-    /// <summary>Номер рабочего адреса подключения; запись и чтение атомарны (общий для каналов одного подключения).</summary>
-    internal sealed class ActiveEndpoint
-    {
-        private int _index;
-
-        public int Index
-        {
-            get => Volatile.Read(ref _index);
-            set => Volatile.Write(ref _index, value);
         }
     }
 }

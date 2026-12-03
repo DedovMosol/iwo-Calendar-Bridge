@@ -68,6 +68,8 @@ namespace IwoBridge.Wpf.Services
 
         public bool NeedsAttention(Exception exception) => Core.Errors.ErrorClassifier.NeedsAttention(EwsTarget.Classify(exception));
 
+        public bool IsInternalServerError(Exception exception) => EwsTarget.Classify(exception) == Core.Errors.OperationErrorKind.ServerInternalError;
+
         public UserMessage Describe(Exception exception)
         {
             return exception is null

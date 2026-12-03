@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
 using System.Net;
@@ -26,8 +27,13 @@ namespace IwoBridge.Ews.Mapping
                     return OperationErrorKind.AccessDenied;
                 case ServiceError.ErrorNonExistentMailbox:
                     return OperationErrorKind.MailboxNotFound;
+                case ServiceError.ErrorInternalServerError:
+                    return OperationErrorKind.ServerInternalError;
+                case ServiceError.ErrorTooManyObjectsOpened:
+                    return OperationErrorKind.StoreResourceLimit;
 
-                // Временные: сервер занят, ящик переносится или хранилище недоступно, таймаут на стороне сервера.
+                // EWSMaxConcurrency — временный отказ: другой запрос может освободить место, реестр/права менять не нужно.
+                case ServiceError.ErrorExceededConnectionCount:
                 case ServiceError.ErrorServerBusy:
                 case ServiceError.ErrorMailboxMoveInProgress:
                 case ServiceError.ErrorMailboxStoreUnavailable:
@@ -53,6 +59,44 @@ namespace IwoBridge.Ews.Mapping
                     return OperationErrorKind.Unknown;
             }
         }
+
+        // При пакетном чтении SDK возвращает отказ в строке ответа, не выбрасывая исключение.
+        internal static void RequireStoreAvailable(IEnumerable<ServiceResponse> responses)
+        {
+            ServiceResponse? firstGlobalError = null;
+            foreach (ServiceResponse response in responses)
+            {
+                if (response.Result == ServiceResult.Success)
+                {
+                    continue;
+                }
+
+                if (response.ErrorCode == ServiceError.ErrorTooManyObjectsOpened)
+                {
+                    throw ItemError(response); // Не повторяем пакет, даже если первая строка вернула ServerBusy.
+                }
+
+                if (response.Result == ServiceResult.Error && IsGlobalReadError(Map(response.ErrorCode)))
+                {
+                    firstGlobalError ??= response;
+                }
+            }
+
+            if (firstGlobalError != null)
+            {
+                throw ItemError(firstGlobalError);
+            }
+        }
+
+        internal static EwsItemErrorException ItemError(ServiceResponse response) =>
+            new EwsItemErrorException(response.ErrorCode, response.ErrorMessage, ReadBackOff(response));
+
+        // В пакетном GetItem ErrorAccessDenied может означать только закрытое личное событие.
+        internal static bool IsGlobalReadError(OperationErrorKind kind) => kind == OperationErrorKind.StoreResourceLimit
+            || kind == OperationErrorKind.ServerInternalError || kind == OperationErrorKind.ServerBusy
+            || kind == OperationErrorKind.Timeout || kind == OperationErrorKind.ConnectionReset;
+
+        internal static bool IsStoreFailure(Exception exception) => ErrorClassifier.StopsBatch(MapException(exception));
 
         public static OperationErrorKind MapException(Exception exception)
         {
@@ -111,10 +155,26 @@ namespace IwoBridge.Ews.Mapping
         /// </summary>
         public static TimeSpan? ServerBackOff(Exception exception)
         {
-            ServiceResponseException? sre = exception as ServiceResponseException
-                ?? exception?.InnerException as ServiceResponseException;
-            if (sre?.Response?.ErrorDetails != null
-                && sre.Response.ErrorDetails.TryGetValue("BackOffMilliseconds", out string value)
+            for (Exception? current = exception; current != null; current = current.InnerException)
+            {
+                if (current is EwsItemErrorException item && item.BackOff.HasValue)
+                {
+                    return item.BackOff;
+                }
+
+                if (current is ServiceResponseException response && ReadBackOff(response.Response) is TimeSpan delay)
+                {
+                    return delay;
+                }
+            }
+
+            return null;
+        }
+
+        private static TimeSpan? ReadBackOff(ServiceResponse? response)
+        {
+            if (response?.ErrorDetails != null
+                && response.ErrorDetails.TryGetValue("BackOffMilliseconds", out string value)
                 && int.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out int milliseconds)
                 && milliseconds > 0)
             {

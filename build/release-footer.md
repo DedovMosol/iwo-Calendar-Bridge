@@ -1,8 +1,11 @@
 ---
 
-**Скачать.** `iwo-Calendar-Bridge-x64.zip` — для 64-битных Windows 7 SP1, 8.1, 10 и 11. `iwo-Calendar-Bridge-x86.zip` —
-для 32-битных Windows (работает и на 64-битных). Нужен .NET Framework 4.8. Распакуйте архив в папку с правом записи
-(не `Program Files`) и запустите `IwoCalendarBridge.exe`. Установка и права администратора не нужны.
+**Скачать.** `iwo-Calendar-Bridge-x64.zip` — для 64-битных Windows, `iwo-Calendar-Bridge-x86.zip` — для 32-битных
+(работает и на x64). Нужны Windows 7 SP1 или новее и .NET Framework 4.8. Распакуйте архив в папку с правом
+записи и запустите `IwoCalendarBridge.exe`. Устанавливать программу и запускать её от администратора не нужно.
 
-**Проверка архива.** `Get-FileHash .\iwo-Calendar-Bridge-x64.zip -Algorithm SHA256` — значение должно совпасть со
-строкой этого архива в `SHA256SUMS.txt`.
+**Проверка архива.** `Get-FileHash .\iwo-Calendar-Bridge-x64.zip -Algorithm SHA256` — сравните результат со
+строкой для скачанного архива в `SHA256SUMS.txt`. Для x86 укажите имя архива x86.
+
+**Настройки.** В архиве есть только пример `config\connection.example.json`. При обновлении закройте Bridge,
+сохраните свою локальную папку `config` и не переносите её вместе с архивом при передаче программы другим.

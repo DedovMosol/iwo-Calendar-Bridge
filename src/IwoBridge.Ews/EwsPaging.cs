@@ -18,7 +18,8 @@ namespace IwoBridge.Ews
     /// </summary>
     internal static class EwsPaging
     {
-        private const int PageSize = 500;
+        // Умеренный объём одного чтения для legacy Store; не равен лимиту открытых объектов сеанса.
+        internal const int PageSize = 100;
         private const int Attempts = 3;
 
         /// <returns>Элементы и признак полноты: <c>false</c> — папка менялась во время всех попыток.</returns>
@@ -52,7 +53,9 @@ namespace IwoBridge.Ews
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 var all = new List<T>();
+                var seen = new HashSet<string>(StringComparer.Ordinal);
                 bool shifted = false;
+                bool terminal = false;
                 int total = 0;
                 for (int expected = 0; ;)
                 {
@@ -74,11 +77,29 @@ namespace IwoBridge.Ews
 
                     for (int i = first; i < page.Items.Count; i++)
                     {
-                        all.Add(page.Items[i]);
+                        T item = page.Items[i];
+                        if (!seen.Add(idOf(item)))
+                        {
+                            shifted = true;
+                            break;
+                        }
+
+                        all.Add(item);
+                    }
+
+                    if (shifted)
+                    {
+                        break;
+                    }
+
+                    if (!page.MoreAvailable)
+                    {
+                        terminal = true;
+                        break;
                     }
 
                     int next = page.NextOffset ?? from + page.Items.Count;
-                    if (!page.MoreAvailable || next <= expected)
+                    if (next <= expected || page.Items.Count <= first)
                     {
                         break;
                     }
@@ -86,7 +107,7 @@ namespace IwoBridge.Ews
                     expected = next;
                 }
 
-                if (!shifted && all.Count == total)
+                if (!shifted && terminal && all.Count == total)
                 {
                     return (all, true);
                 }

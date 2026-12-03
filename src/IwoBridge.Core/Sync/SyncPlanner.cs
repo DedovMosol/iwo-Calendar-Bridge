@@ -94,10 +94,13 @@ namespace IwoBridge.Core.Sync
                     continue;
                 }
 
-                BridgeCopy keep = ChooseCopy(own, item.ContentHash);
-                foreach (BridgeCopy extra in own.Where(c => !ReferenceEquals(c, keep)))
+                BridgeCopy keep = ChooseCopy(own, item);
+                if (source.IsComplete)
                 {
-                    duplicates.Add(new SyncAction(SyncActionKind.Delete, SyncReason.DuplicateCopy, item, extra));
+                    foreach (BridgeCopy extra in own.Where(c => !ReferenceEquals(c, keep)))
+                    {
+                        duplicates.Add(new SyncAction(SyncActionKind.Delete, SyncReason.DuplicateCopy, item, extra));
+                    }
                 }
 
                 if (keep.Kind != item.Kind)
@@ -123,7 +126,8 @@ namespace IwoBridge.Core.Sync
             BridgeCopy[] copiesInWindow = allCopies.Where(c => c.Overlaps(start, end)).ToArray();
             if (source.IsComplete)
             {
-                foreach (BridgeCopy orphan in copiesInWindow.Where(c => !sources.ContainsKey(c.SourceId) && !conflictSet.Contains(c.SourceId)))
+                foreach (BridgeCopy orphan in copiesInWindow.Where(c => c.CanDeleteWhenMissing
+                    && !sources.ContainsKey(c.SourceId) && !conflictSet.Contains(c.SourceId)))
                 {
                     deletes.Add(new SyncAction(SyncActionKind.Delete, SyncReason.DeletedInSource, null, orphan));
                 }
@@ -145,8 +149,8 @@ namespace IwoBridge.Core.Sync
             return new SyncPlan(actions, unchanged, conflicts, blockReason, suppressed);
         }
 
-        /// <summary>Какую из копий одного события оставить: с актуальным отпечатком, иначе первую по ItemId.</summary>
-        private static BridgeCopy ChooseCopy(BridgeCopy[] copies, string hash)
+        /// <summary>Сначала актуальная, затем не помеченная как недописанная. Не удаляем последнюю целую копию ради черновой.</summary>
+        private static BridgeCopy ChooseCopy(BridgeCopy[] copies, SourceEvent item)
         {
             if (copies.Length == 1)
             {
@@ -154,7 +158,11 @@ namespace IwoBridge.Core.Sync
             }
 
             IOrderedEnumerable<BridgeCopy> ordered = copies.OrderBy(c => c.ItemId, StringComparer.Ordinal);
-            return ordered.FirstOrDefault(c => string.Equals(c.ContentHash, hash, StringComparison.Ordinal)) ?? ordered.First();
+            bool Complete(BridgeCopy copy) => !string.Equals(copy.ContentHash, BridgeCopy.IncompleteStamp, StringComparison.Ordinal);
+            return ordered.FirstOrDefault(c => c.Kind == item.Kind && string.Equals(c.ContentHash, item.ContentHash, StringComparison.Ordinal))
+                ?? ordered.FirstOrDefault(c => c.Kind == item.Kind && Complete(c))
+                ?? ordered.FirstOrDefault(Complete)
+                ?? ordered.First();
         }
 
         private static string? MassDeleteReason(SourceSnapshot source, int copiesInWindow, int deletes, SyncOptions options)

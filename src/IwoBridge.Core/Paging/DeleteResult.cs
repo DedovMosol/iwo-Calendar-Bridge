@@ -27,16 +27,20 @@ namespace IwoBridge.Core.Paging
     /// </summary>
     public readonly struct DeleteResult
     {
-        private DeleteResult(DeleteItemStatus status, string? errorCode)
+        private DeleteResult(DeleteItemStatus status, string? errorCode, Exception? stopReason = null)
         {
             Status = status;
             ErrorCode = errorCode;
+            StopReason = stopReason;
         }
 
         public DeleteItemStatus Status { get; }
 
         /// <summary>Код ошибки сервера при <see cref="DeleteItemStatus.Failed"/> (иначе <c>null</c>).</summary>
         public string? ErrorCode { get; }
+
+        /// <summary>Отказ всего подключения: учесть подтверждённые строки текущего пакета, не отправлять следующий.</summary>
+        public Exception? StopReason { get; }
 
         public static DeleteResult Removed()
         {
@@ -48,14 +52,14 @@ namespace IwoBridge.Core.Paging
             return new DeleteResult(DeleteItemStatus.AlreadyAbsent, null);
         }
 
-        public static DeleteResult Failed(string errorCode)
+        public static DeleteResult Failed(string errorCode, Exception? stopReason = null)
         {
             if (string.IsNullOrWhiteSpace(errorCode))
             {
                 throw new ArgumentException("Нужен код ошибки.", nameof(errorCode));
             }
 
-            return new DeleteResult(DeleteItemStatus.Failed, errorCode);
+            return new DeleteResult(DeleteItemStatus.Failed, errorCode, stopReason);
         }
 
         /// <summary>Учтён ли элемент как успешно обработанный (удалён или уже отсутствовал).</summary>

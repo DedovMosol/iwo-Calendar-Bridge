@@ -82,6 +82,65 @@ namespace IwoBridge.Outlook
             }
         }
 
+        /// <summary>Настроить новое правило Outlook; RecurrenceType задаётся до зависящих от него полей.</summary>
+        internal static void Apply(object value, RecurrenceRule rule, DateTime localStart, DateTime localEnd)
+        {
+            dynamic pattern = value;
+            int type;
+            switch (rule.Pattern)
+            {
+                case RecurrencePattern.Daily: type = Daily; break;
+                case RecurrencePattern.Weekly: type = Weekly; break;
+                case RecurrencePattern.MonthlyAbsolute: type = Monthly; break;
+                case RecurrencePattern.MonthlyRelative: type = MonthNth; break;
+                case RecurrencePattern.YearlyAbsolute: type = Yearly; break;
+                case RecurrencePattern.YearlyRelative: type = YearNth; break;
+                default: throw new NotSupportedException("Неизвестное правило повторения.");
+            }
+
+            pattern.RecurrenceType = type;
+            if (type != Yearly && type != YearNth)
+            {
+                pattern.Interval = rule.Interval;
+            }
+
+            if (rule.Days != WeekDays.None)
+            {
+                pattern.DayOfWeekMask = (int)rule.Days;
+            }
+
+            if (rule.DayOfMonth != 0)
+            {
+                pattern.DayOfMonth = rule.DayOfMonth;
+            }
+
+            if (rule.Week != WeekOfMonth.None)
+            {
+                pattern.Instance = (int)rule.Week;
+            }
+
+            if (rule.Month != 0)
+            {
+                pattern.MonthOfYear = rule.Month;
+            }
+
+            pattern.PatternStartDate = rule.StartDate;
+            pattern.StartTime = localStart;
+            pattern.Duration = checked((int)(localEnd - localStart).TotalMinutes);
+            if (rule.EndDate.HasValue)
+            {
+                pattern.PatternEndDate = rule.EndDate.Value;
+            }
+            else if (rule.Occurrences.HasValue)
+            {
+                pattern.Occurrences = rule.Occurrences.Value;
+            }
+            else
+            {
+                pattern.NoEndDate = true;
+            }
+        }
+
         private static WeekDays DayOf(DateTime date) => (WeekDays)(1 << (int)date.DayOfWeek);
     }
 }

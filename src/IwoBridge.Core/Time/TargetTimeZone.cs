@@ -4,23 +4,24 @@ using System.Globalization;
 namespace IwoBridge.Core.Time
 {
     /// <summary>
-    /// Местный часовой пояс приёмника как фиксированное смещение от UTC без перехода на летнее время.
-    /// Значение смещения приходит из конфигурации организации (не зашито в код).
-    ///
-    /// Фиксированное смещение вместо <see cref="TimeZoneInfo"/> по имени выбрано сознательно: таблицы
-    /// поясов на старых серверах (например, Windows Server 2003) могут не содержать актуальных правил,
-    /// а имя пояса на клиенте и сервере может резолвиться по-разному. Смещение детерминировано и
-    /// не зависит от версии ОС. Пояса с переходом на летнее время — вне текущего
-    /// объёма (YAGNI); при необходимости добавляются отдельной реализацией абстракции времени.
+    /// Пояс календарных дат и времени. Для EWS — фиксированное смещение из профиля: старый сервер может
+    /// использовать другие правила Windows. Для Outlook — правила локальной системы, включая переходы.
     /// </summary>
     public sealed class TargetTimeZone
     {
         private static readonly TimeSpan MaxOffset = TimeSpan.FromHours(14);
 
-        private TargetTimeZone(TimeSpan offset)
+        private readonly TimeZoneInfo? _rules;
+
+        private TargetTimeZone(TimeSpan offset, TimeZoneInfo? rules = null)
         {
             Offset = offset;
+            _rules = rules;
         }
+
+        /// <summary>Локальный Outlook: календарные даты учитывают правила Windows для каждой даты, не сегодняшнее смещение.</summary>
+        public static TargetTimeZone FromRules(TimeZoneInfo rules) =>
+            new TargetTimeZone((rules ?? throw new ArgumentNullException(nameof(rules))).BaseUtcOffset, rules);
 
         /// <summary>Смещение от UTC (положительное — к востоку).</summary>
         public TimeSpan Offset { get; }
@@ -125,9 +126,7 @@ namespace IwoBridge.Core.Time
                 throw new ArgumentException("Конец периода раньше его начала.", nameof(endLocalDateInclusive));
             }
 
-            DateTime startUtc = DateTime.SpecifyKind(startLocalMidnight - Offset, DateTimeKind.Utc);
-            DateTime endUtc = DateTime.SpecifyKind(endLocalMidnightExclusive - Offset, DateTimeKind.Utc);
-            return (startUtc, endUtc);
+            return (LocalToUtc(startLocalMidnight), LocalToUtc(endLocalMidnightExclusive));
         }
 
         /// <summary>
@@ -137,7 +136,8 @@ namespace IwoBridge.Core.Time
         /// </summary>
         public DateTime UtcToLocal(DateTime utc)
         {
-            long ticks = TimeMapper.ToUtc(utc).Ticks + Offset.Ticks;
+            utc = TimeMapper.ToUtc(utc);
+            long ticks = utc.Ticks + (_rules?.GetUtcOffset(utc) ?? Offset).Ticks;
             if (ticks < DateTime.MinValue.Ticks)
             {
                 ticks = DateTime.MinValue.Ticks;
@@ -155,7 +155,14 @@ namespace IwoBridge.Core.Time
         /// </summary>
         public DateTime LocalToUtc(DateTime local)
         {
-            long ticks = DateTime.SpecifyKind(local, DateTimeKind.Unspecified).Ticks - Offset.Ticks;
+            local = DateTime.SpecifyKind(local, DateTimeKind.Unspecified);
+            // Некоторые пояса сдвигают часы в полночь. В несуществующую минуту берём первую действительную.
+            while (_rules != null && _rules.IsInvalidTime(local) && local <= DateTime.MaxValue.AddMinutes(-1))
+            {
+                local = local.AddMinutes(1);
+            }
+
+            long ticks = local.Ticks - (_rules?.GetUtcOffset(local) ?? Offset).Ticks;
             if (ticks < DateTime.MinValue.Ticks)
             {
                 ticks = DateTime.MinValue.Ticks;

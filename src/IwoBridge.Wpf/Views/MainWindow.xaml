@@ -46,7 +46,7 @@
                 <Button Grid.Column="2" Margin="16,0,0,0" Content="Учётные _записи…" VerticalAlignment="Center"
                         AutomationProperties.AutomationId="AccountsButton"
                         Command="{Binding AccountsCommand}"
-                        ToolTip="Все подключения по EWS: приёмник (куда копировать), источник по EWS (откуда, если не из Outlook), почта для очистки. Добавить, изменить, забыть пароль, удалить. Во время операции недоступно." />
+                        ToolTip="Подключения EWS для копирования и очистки. Календари Outlook выбираются на вкладке «Копирование»." />
                 <Button Grid.Column="3" Margin="8,0,0,0" Content="История" VerticalAlignment="Center"
                         Command="{Binding HistoryCommand}" AutomationProperties.AutomationId="HistoryButton"
                         ToolTip="Журнал операций: когда, что скопировано или удалено, сколько, с каким итогом. (Ctrl+H)" />

@@ -6,6 +6,7 @@ using System.Linq;
 using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
+using IwoBridge.Core.Errors;
 using IwoBridge.Core.Sync;
 using IwoBridge.Core.Time;
 
@@ -28,25 +29,24 @@ namespace IwoBridge.Outlook
     internal sealed class OutlookSource : ISourceCalendar
     {
         // Свойства MAPI по пространству имён: в таблице их даты приходят в UTC (а по обычным именам — в местном времени).
-        private const string StartProp = "urn:schemas:calendar:dtstart";
-        private const string EndProp = "urn:schemas:calendar:dtend";
-        private const string RecurringProp = "http://schemas.microsoft.com/mapi/id/{00062002-0000-0000-C000-000000000046}/8223000B";
-        private const string ClipEndProp = "http://schemas.microsoft.com/mapi/id/{00062002-0000-0000-C000-000000000046}/82360040";
         private const string GlobalIdProp = "http://schemas.microsoft.com/mapi/id/{6ED8DA90-450B-101B-98DA-00AA003F1305}/00030102";
+        private static readonly string[] TableProperties =
+        {
+            "EntryID", OutlookProperties.Start, OutlookProperties.End,
+            OutlookProperties.Recurring, OutlookProperties.ClipEnd, GlobalIdProp, OutlookProperties.UnicodeColumn(OutlookProperties.SourceId),
+        };
 
-        // Категории события точным списком (PidNameKeywords, многозначная строка): в строке Categories они разделены
-        // разделителем списка Windows, а он может встретиться и в самом названии.
-        private const string KeywordsProp = "http://schemas.microsoft.com/mapi/string/{00020329-0000-0000-C000-000000000046}/Keywords";
+        // PR_ATTACH_LONG_FILENAME и PR_ATTACH_FILENAME: сначала Unicode, затем ANSI для старых хранилищ.
+        private static readonly string[] AttachNameProps =
+        {
+            OutlookProperties.AttachmentLongName,
+            "http://schemas.microsoft.com/mapi/proptag/0x3707001E",
+            "http://schemas.microsoft.com/mapi/proptag/0x3704001F",
+            "http://schemas.microsoft.com/mapi/proptag/0x3704001E",
+        };
 
-        // PR_RTF_COMPRESSED — Outlook 2007 (RTFBody появился в 2010). Уже сжатый MS-OXRTFCP, не оборачивать MELA ещё раз.
-        private const string RtfCompressedProp = "http://schemas.microsoft.com/mapi/proptag/0x10090102";
-
-        // PR_ATTACH_CONTENT_ID — картинка в HTML (cid:). Exchange 2007 принимает ContentId у FileAttachment, IsInline — нет (2010+).
-        private const string AttachContentIdProp = "http://schemas.microsoft.com/mapi/proptag/0x3712001F";
-
-        // Метка копии моста (то же именованное свойство, что пишет приёмник EWS: набор и имя — константы продукта).
-        // Тип (0x001F — строка) указывается явно: именованное свойство из своего набора Outlook иначе не принимает.
-        private const string BridgeMarkProp = "http://schemas.microsoft.com/mapi/string/{8E2B2E7A-0D2A-4E6E-9E8C-9C2B1A7F3D10}/IwoBridgeSourceId/0x0000001F";
+        private const int AttachmentPropertyFailure = unchecked((int)0x80004005); // E_FAIL
+        private const int AttachmentPropertyMissing = OutlookProperties.Missing;
 
         // OlAttachmentType: файл, вложенное письмо или элемент (сохраняется как .msg), ссылка, объект OLE.
         private const int OlByValue = 1;
@@ -81,6 +81,10 @@ namespace IwoBridge.Outlook
 
         public string Label => "Outlook: " + _calendar.Label;
 
+        internal OutlookCalendarRef Calendar => _calendar;
+
+        internal OutlookSession Session => _session;
+
         /// <summary>Переносятся файлы и вложенные элементы; ссылки (файл не в событии) и объекты OLE — нет.</summary>
         internal static bool IsCopied(int attachmentType) =>
             attachmentType == OlByValue || attachmentType == OlEmbeddedItem || attachmentType == OlOLE;
@@ -103,6 +107,60 @@ namespace IwoBridge.Outlook
             }
 
             return name;
+        }
+
+        /// <summary>FileName у старых вложений может быть недоступен. Не пропускаем файл: берём сохранённое имя из MAPI или DisplayName.</summary>
+        internal static string ReadAttachmentName(object value, int type)
+        {
+            dynamic attachment = value;
+            string? name = AttachmentText(() => attachment.FileName);
+            if (name is null)
+            {
+                dynamic? accessor = null;
+                try
+                {
+                    accessor = AttachmentProperty(() => attachment.PropertyAccessor);
+                    if (accessor != null)
+                    {
+                        foreach (string property in AttachNameProps)
+                        {
+                            name = AttachmentText(() => accessor.GetProperty(property));
+                            if (name != null)
+                            {
+                                break;
+                            }
+                        }
+                    }
+                }
+                finally
+                {
+                    Com.Release(accessor);
+                }
+
+                name ??= AttachmentText(() => attachment.DisplayName);
+            }
+
+            if (name is null)
+            {
+                throw new InvalidOperationException("Outlook не вернул имя вложения ни через FileName, ни через MAPI или DisplayName.");
+            }
+
+            return AttachmentName(name, type);
+        }
+
+        private static string? AttachmentText(Func<object?> read) =>
+            AttachmentProperty(read) is string value && !string.IsNullOrWhiteSpace(value) ? value : null;
+
+        private static object? AttachmentProperty(Func<object?> read)
+        {
+            try
+            {
+                return read();
+            }
+            catch (COMException ex) when (ex.ErrorCode == AttachmentPropertyFailure || ex.ErrorCode == AttachmentPropertyMissing)
+            {
+                return null;
+            }
         }
 
         /// <summary>Есть ли в RTF вставленная картинка (тогда описание переносится, даже если текста нет).</summary>
@@ -146,7 +204,7 @@ namespace IwoBridge.Outlook
                     try
                     {
                         storeId = (string)folder.StoreID;
-                        rows = ReadTable(folder, cancellationToken);
+                        rows = ReadTable((object)folder, cancellationToken);
                         colors = ReadCategoryColors((object)ns, (object)folder);
                     }
                     finally
@@ -168,8 +226,12 @@ namespace IwoBridge.Outlook
                         SourceItem? item = ReadItem((object)ns, row, storeId, warnings, out string? failure);
                         if (item is null)
                         {
-                            unreadable++;
-                            firstFailure = firstFailure ?? failure;
+                            if (failure != null)
+                            {
+                                unreadable++;
+                                firstFailure = firstFailure ?? failure;
+                            }
+
                             continue;
                         }
 
@@ -229,9 +291,10 @@ namespace IwoBridge.Outlook
                     dynamic? appointment = null, attachments = null;
                     try
                     {
-                        appointment = ns.GetItemFromID(entryId, storeId);
-                        attachments = appointment.Attachments;
-                        Directory.CreateDirectory(temp);
+                        appointment = OperationStep.Run<object>("Outlook GetItemFromID: открытие события для чтения вложений",
+                            () => ns.GetItemFromID(entryId, storeId));
+                        attachments = OperationStep.Run<object>("Outlook: открытие списка вложений", () => appointment.Attachments);
+                        OperationStep.Run("Outlook: создание временной папки для вложений", () => { Directory.CreateDirectory(temp); });
                         int count = (int)attachments.Count;
                         for (int i = 1; i <= count; i++)
                         {
@@ -243,11 +306,9 @@ namespace IwoBridge.Outlook
                                 {
                                     // Outlook отдаёт содержимое только файлом: временный файл удаляется сразу после чтения.
                                     string path = Path.Combine(temp, i.ToString(CultureInfo.InvariantCulture));
-                                    attachment.SaveAsFile(path);
-                                    list.Add(new AttachmentContent(
-                                        AttachmentName((string)attachment.FileName, type),
-                                        File.ReadAllBytes(path),
-                                        TryContentId((object)attachment)));
+                                    OperationStep.Run("Outlook SaveAsFile: сохранение вложения № " + i + " (тип " + type + ")",
+                                        () => { attachment.SaveAsFile(path); });
+                                    list.Add(LoadAttachment((object)attachment, type, path));
                                     File.Delete(path);
                                 }
                             }
@@ -306,9 +367,10 @@ namespace IwoBridge.Outlook
                     dynamic? appointment = null, pattern = null, found = null, occItem = null, attachments = null;
                     try
                     {
-                        appointment = ns.GetItemFromID(entryId, storeId);
-                        pattern = appointment.GetRecurrencePattern();
-                        found = pattern.Exceptions;
+                        appointment = OperationStep.Run<object>("Outlook GetItemFromID: открытие серии для чтения вложений повторения",
+                            () => ns.GetItemFromID(entryId, storeId));
+                        pattern = OperationStep.Run<object>("Outlook GetRecurrencePattern: открытие правила серии", () => appointment.GetRecurrencePattern());
+                        found = OperationStep.Run<object>("Outlook: открытие исключений серии", () => pattern.Exceptions);
                         int count = (int)found.Count;
                         for (int i = 1; i <= count; i++)
                         {
@@ -340,8 +402,8 @@ namespace IwoBridge.Outlook
                             return Array.Empty<AttachmentContent>();
                         }
 
-                        attachments = occItem.Attachments;
-                        Directory.CreateDirectory(temp);
+                        attachments = OperationStep.Run<object>("Outlook: открытие списка вложений повторения", () => occItem.Attachments);
+                        OperationStep.Run("Outlook: создание временной папки для вложений", () => { Directory.CreateDirectory(temp); });
                         int n = (int)attachments.Count;
                         for (int i = 1; i <= n; i++)
                         {
@@ -352,11 +414,9 @@ namespace IwoBridge.Outlook
                                 if (IsCopied(type))
                                 {
                                     string path = Path.Combine(temp, i.ToString(CultureInfo.InvariantCulture));
-                                    attachment.SaveAsFile(path);
-                                    list.Add(new AttachmentContent(
-                                        AttachmentName((string)attachment.FileName, type),
-                                        File.ReadAllBytes(path),
-                                        TryContentId((object)attachment)));
+                                    OperationStep.Run("Outlook SaveAsFile: сохранение вложения № " + i + " (тип " + type + ")",
+                                        () => { attachment.SaveAsFile(path); });
+                                    list.Add(LoadAttachment((object)attachment, type, path));
                                     File.Delete(path);
                                 }
                             }
@@ -383,7 +443,17 @@ namespace IwoBridge.Outlook
                 cancellationToken);
         }
 
-        private static void DeleteQuietly(string directory)
+        private static AttachmentContent LoadAttachment(object attachment, int type, string path)
+        {
+            string name = OperationStep.Run("Outlook: имя файла вложения", () => ReadAttachmentName(attachment, type));
+            string? cid = TryContentId(attachment);
+            bool inline = cid != null && AttachmentProperty(() => OutlookProperties.ReadOptional(attachment, OutlookProperties.AttachmentFlags)) is int flags
+                && (flags & OutlookProperties.MhtmlReference) != 0;
+            return new AttachmentContent(name, File.ReadAllBytes(path), cid, RenderingPosition(attachment),
+                isEmbeddedObject: type == OlOLE, isInlinePicture: inline);
+        }
+
+        internal static void DeleteQuietly(string directory)
         {
             try
             {
@@ -398,68 +468,34 @@ namespace IwoBridge.Outlook
             }
         }
 
-        private static List<Row> ReadTable(dynamic folder, CancellationToken cancellationToken)
+        private static List<Row> ReadTable(object folder, CancellationToken cancellationToken)
         {
             var rows = new List<Row>();
-            dynamic? table = null, columns = null;
-            try
+            OutlookCalendarTable.Visit(folder, TableProperties, requiredCount: 6, cancellationToken, (row, values, available) =>
             {
-                table = folder.GetTable();
-                columns = table.Columns;
-                columns.RemoveAll();
-                foreach (string property in new[] { "EntryID", StartProp, EndProp, RecurringProp, ClipEndProp, GlobalIdProp })
+                if (values[6] is string mark && mark.Length > 0)
                 {
-                    Com.Release(columns.Add(property)); // Add возвращает объект столбца — он не нужен
+                    return;
                 }
 
-                bool marks = TryAddColumn(columns, BridgeMarkProp);
-                while (!(bool)table.EndOfTable)
+                if (!(values[0] is string entryId) || entryId.Length == 0)
                 {
-                    cancellationToken.ThrowIfCancellationRequested();
-                    StaWorker.Touch();
-                    dynamic row = table.GetNextRow();
-                    try
-                    {
-                        // GetValues — значения всех столбцов одним вызовом (индексы с нуля в порядке добавления).
-                        object[] values = (object[])row.GetValues();
-                        bool isBridgeCopy = marks && values[6] is string mark && mark.Length > 0;
-                        if (!isBridgeCopy && values[1] is DateTime s && values[2] is DateTime e)
-                        {
-                            bool recurring = values[3] is bool b && b;
-                            DateTime spanEnd = recurring ? values[4] is DateTime clip ? TimeMapper.ToUtc(clip) : DateTime.MaxValue : TimeMapper.ToUtc(e);
-                            string globalId = values[5] is null ? string.Empty : (string)row.BinaryToString(6);
-                            rows.Add(new Row((string)values[0], globalId, TimeMapper.ToUtc(s), spanEnd));
-                        }
-                    }
-                    finally
-                    {
-                        Com.Release(row);
-                    }
+                    throw new InvalidOperationException("Outlook не вернул идентификатор события источника; снимок неполон.");
                 }
-            }
-            finally
-            {
-                Com.Release(columns);
-                Com.Release(table);
-            }
 
+                string globalId = values[5] is Array ? (string)((dynamic)row).BinaryToString(6) : string.Empty;
+                // Таблица — только предварительный фильтр. Открываем элемент, если по строке нельзя установить его даты.
+                if (!(values[1] is DateTime start) || !(values[2] is DateTime end) || end < start)
+                {
+                    rows.Add(new Row(entryId, globalId, DateTime.MinValue, DateTime.MaxValue, checkMark: !available[6]));
+                    return;
+                }
+
+                bool recurring = values[3] is bool b && b;
+                DateTime spanEnd = recurring ? values[4] is DateTime clip ? TimeMapper.ToUtc(clip) : DateTime.MaxValue : TimeMapper.ToUtc(end);
+                rows.Add(new Row(entryId, globalId, TimeMapper.ToUtc(start), spanEnd, checkMark: !available[6]));
+            });
             return rows;
-        }
-
-        /// <summary>Столбец, которого может не быть в хранилище (метка моста): не добавился — читаем без него.</summary>
-        private static bool TryAddColumn(dynamic columns, string property)
-        {
-            // Outlook сообщает о неподходящем столбце и COMException, и ArgumentException («Value does not fall within the
-            // expected range», проверено вживую).
-            try
-            {
-                Com.Release(columns.Add(property));
-                return true;
-            }
-            catch (Exception ex) when ((ex is COMException || ex is ArgumentException) && !OutlookSession.IsFatal(ex))
-            {
-                return false;
-            }
         }
 
         private static SourceItem? ReadItem(dynamic ns, Row row, string storeId, List<string> warnings, out string? failure)
@@ -470,6 +506,11 @@ namespace IwoBridge.Outlook
             try
             {
                 appointment = ns.GetItemFromID(row.EntryId, storeId);
+                if (row.CheckMark && OutlookProperties.ReadOptional((object)appointment, OutlookProperties.SourceId) is string mark && mark.Length > 0)
+                {
+                    return null; // Это копия, а не непрочитанное событие.
+                }
+
                 string subject = (string)appointment.Subject;
                 string globalId = (string)appointment.GlobalAppointmentID;
                 string sourceId = string.IsNullOrEmpty(globalId) ? row.EntryId : globalId;
@@ -485,23 +526,24 @@ namespace IwoBridge.Outlook
                 // Описание с оформлением и картинками — RTF, как его хранит Outlook. Пустое описание (у Outlook это
                 // всё равно RTF-заготовка в десятки КБ) не переносится: копия получит пустой текст.
                 step = "описание";
-                (string body, byte[]? rtf) = ReadDescription((object)appointment);
+                (string body, byte[]? rtf, bool bodyIsHtml) = ReadDescription((object)appointment);
 
                 step = "категории";
                 IReadOnlyList<string> categories = ReadCategories((object)appointment);
 
                 RecurrenceRule? rule = null;
                 DateTime? seriesEnd = null;
+                string? zoneId = null;
                 var exceptions = new List<SourceException>();
                 if ((bool)appointment.IsRecurring)
                 {
                     step = "правило серии";
-                    (rule, seriesEnd) = ReadSeries((object)appointment, subject, end, categories, exceptions, warnings);
+                    (rule, seriesEnd, zoneId) = ReadSeries((object)appointment, subject, end, categories, rtf, exceptions, warnings);
                 }
 
                 return new SourceItem(
                     sourceId, subject, (string)appointment.Location, body, start, end, allDay, busy, sensitivity, rule, seriesEnd, exceptions, attachments, rtf,
-                    categories);
+                    categories, zoneId, bodyIsHtml);
             }
 #pragma warning disable CA1031 // Непрочитанное событие делает чтение неполным (без удалений), но не обрывает его.
             catch (Exception ex) when (!OutlookSession.IsFatal(ex))
@@ -509,7 +551,9 @@ namespace IwoBridge.Outlook
             {
                 // Сбой всего Outlook (закрыт, упал, занят) сюда не попадает: чтение прерывается целиком и повторяется после
                 // переподключения, а не помечает все оставшиеся события непрочитанными.
-                failure = step + ": " + ex.Message;
+                string? detail = OperationStep.Of(ex);
+                failure = step + ": " + (detail is null ? string.Empty : detail + ": ")
+                    + ex.GetType().Name + " (0x" + ex.HResult.ToString("X8", CultureInfo.InvariantCulture) + "): " + ex.Message;
                 return null;
             }
             finally
@@ -521,23 +565,26 @@ namespace IwoBridge.Outlook
         private static List<SyncAttachment> ReadAttachments(dynamic appointment, string subject, List<string> warnings)
         {
             var attachments = new List<SyncAttachment>();
-            dynamic list = appointment.Attachments;
+            dynamic list = OperationStep.Run<object>("Outlook: открытие списка вложений", () => appointment.Attachments);
             try
             {
-                int count = (int)list.Count;
+                int count = OperationStep.Run("Outlook: число вложений", () => (int)list.Count);
                 for (int i = 1; i <= count; i++)
                 {
-                    dynamic attachment = list.Item(i);
+                    dynamic attachment = OperationStep.Run<object>("Outlook: открытие вложения", () => list.Item(i));
                     try
                     {
-                        int type = (int)attachment.Type;
+                        int type = OperationStep.Run("Outlook: тип вложения", () => (int)attachment.Type);
                         if (IsCopied(type))
                         {
-                            attachments.Add(new SyncAttachment(AttachmentName((string)attachment.FileName, type), (int)attachment.Size));
+                            string fileName = OperationStep.Run("Outlook: имя файла вложения", () => ReadAttachmentName((object)attachment, type));
+                            int length = OperationStep.Run("Outlook: размер вложения", () => (int)attachment.Size);
+                            attachments.Add(new SyncAttachment(fileName, length));
                         }
                         else
                         {
-                            warnings.Add("«" + subject + "»: вложение «" + (string)attachment.DisplayName + "» — ссылка на файл вне события, в копию не переносится.");
+                            string displayName = OperationStep.Run("Outlook: имя ссылки на вложение", () => (string)attachment.DisplayName);
+                            warnings.Add("«" + subject + "»: вложение «" + displayName + "» — ссылка на файл вне события, в копию не переносится.");
                         }
                     }
                     finally
@@ -554,9 +601,22 @@ namespace IwoBridge.Outlook
             return attachments;
         }
 
-        private static (RecurrenceRule Rule, DateTime? SeriesEnd) ReadSeries(
-            dynamic appointment, string subject, DateTime end, IReadOnlyList<string> categories, List<SourceException> exceptions, List<string> warnings)
+        private static (RecurrenceRule Rule, DateTime? SeriesEnd, string? ZoneId) ReadSeries(
+            dynamic appointment, string subject, DateTime end, IReadOnlyList<string> categories, byte[]? seriesRtf,
+            List<SourceException> exceptions, List<string> warnings)
         {
+            dynamic timeZone = appointment.StartTimeZone;
+            string zoneId;
+            try
+            {
+                zoneId = (string)timeZone.ID;
+            }
+            finally
+            {
+                Com.Release(timeZone);
+            }
+
+            TargetTimeZone zone = TargetTimeZone.FromRules(TimeZoneInfo.FindSystemTimeZoneById(zoneId));
             dynamic pattern = appointment.GetRecurrencePattern();
             dynamic? found = null;
             try
@@ -580,14 +640,13 @@ namespace IwoBridge.Outlook
                     // Конец последнего повторения: его начало (дата окончания правила + время начала) плюс длительность —
                     // а не время конца в тот же день: у события через полночь и «на весь день» конец — на следующие сутки.
                     DateTime lastStartLocal = p.PatternEndDate.Date + ((DateTime)pattern.StartTime).TimeOfDay;
-                    seriesEnd = LocalToUtc(lastStartLocal.AddMinutes((int)pattern.Duration));
+                    seriesEnd = zone.LocalToUtc(lastStartLocal.AddMinutes((int)pattern.Duration));
                     if (seriesEnd < end)
                     {
                         seriesEnd = end;
                     }
                 }
 
-                (string seriesBody, byte[]? seriesRtf) = ReadDescription((object)appointment);
                 found = pattern.Exceptions;
                 int count = (int)found.Count;
                 for (int i = 1; i <= count; i++)
@@ -595,7 +654,7 @@ namespace IwoBridge.Outlook
                     dynamic exception = found.Item(i);
                     try
                     {
-                        exceptions.Add(ReadException((object)exception, subject, categories, warnings, seriesRtf));
+                        exceptions.Add(ReadException((object)exception, subject, categories, warnings, seriesRtf, (bool)appointment.AllDayEvent));
                     }
                     finally
                     {
@@ -603,7 +662,7 @@ namespace IwoBridge.Outlook
                     }
                 }
 
-                return (rule, seriesEnd);
+                return (rule, seriesEnd, string.Equals(zoneId, TimeZoneInfo.Local.Id, StringComparison.OrdinalIgnoreCase) ? null : zoneId);
             }
             finally
             {
@@ -613,7 +672,7 @@ namespace IwoBridge.Outlook
         }
 
         private static SourceException ReadException(
-            dynamic exception, string subject, IReadOnlyList<string> seriesCategories, List<string> warnings, byte[]? seriesRtf)
+            dynamic exception, string subject, IReadOnlyList<string> seriesCategories, List<string> warnings, byte[]? seriesRtf, bool seriesAllDay)
         {
             DateTime originalLocal = (DateTime)exception.OriginalDate;
             DateTime original = LocalToUtc(originalLocal);
@@ -629,23 +688,21 @@ namespace IwoBridge.Outlook
             }
             catch (COMException ex) when (!OutlookSession.IsFatal(ex))
             {
-                // Повреждённое исключение серии: Outlook его не открывает ни через исключение, ни через GetOccurrence
-                // (проверено вживую на общем календаре). Копия без него — как без удалённого повторения; остальная серия
-                // переносится, человек видит замечание.
-                warnings.Add("Серия «" + subject + "»: изменённое повторение от " + originalLocal.ToString("dd.MM.yyyy", Russian)
-                    + " не открывается в Outlook — в копию не попадает.");
-                return new SourceException(original, true);
+                // Ошибка открытия не означает удаление. Снимок серии неполон; CopyRunner не перезапишет её по нему.
+                throw new InvalidOperationException("Серия «" + subject + "»: изменённое повторение от "
+                    + originalLocal.ToString("dd.MM.yyyy", Russian) + " не открывается в Outlook; серия не прочитана целиком.", ex);
             }
 
             try
             {
                 int sensitivity = (int)changed.Sensitivity;
-                (string occurrenceBody, byte[]? rtf) = ReadDescription((object)changed);
+                (string occurrenceBody, byte[]? rtf, bool bodyIsHtml) = ReadDescription((object)changed);
                 if (rtf != null && seriesRtf != null && rtf.SequenceEqual(seriesRtf))
                 {
                     rtf = null;
                 }
 
+                bool occurrenceAllDay = (bool)changed.AllDayEvent;
                 return new SourceException(
                     original,
                     false,
@@ -657,7 +714,8 @@ namespace IwoBridge.Outlook
                     isPrivate: sensitivity == OlPrivate || sensitivity == OlConfidential,
                     categories: EventCategories.OfOccurrence(ReadCategories((object)changed), seriesCategories),
                     rtfCompressed: rtf,
-                    attachments: ReadAttachments((object)changed, (string)changed.Subject, warnings));
+                    attachments: ReadAttachments((object)changed, (string)changed.Subject, warnings), bodyIsHtml: bodyIsHtml,
+                    isAllDayOverride: occurrenceAllDay == seriesAllDay ? (bool?)null : occurrenceAllDay);
             }
             finally
             {
@@ -696,19 +754,17 @@ namespace IwoBridge.Outlook
         /// Текст или HTML плюс RTF, если его стоит копировать. HTML не отменяет RTF: календарь Exchange 2007 хранит
         /// описание в RTF, один HTML через EWS часто не записывается.
         /// </summary>
-        internal static (string Body, byte[]? Rtf) ReadDescription(dynamic appointment)
+        internal static (string Body, byte[]? Rtf, bool IsHtml) ReadDescription(dynamic appointment)
         {
             string plain = (string)appointment.Body ?? string.Empty;
-            string body = Description((object)appointment);
-            byte[]? raw = RtfBody((object)appointment);
-            // ShouldCopy по обычному Body, не по HTML: иначе пустая RTF-заготовка едет вместо HTML и на 2007 тело пустое.
+            (string body, bool isHtml) = Description((object)appointment, plain);
+            byte[]? raw = ReadRtf((object)appointment);
             byte[]? rtf = MapiRtf.ShouldCopy(raw, plain) ? MapiRtf.EnsureCompressed(raw!) : null;
-            return (body, rtf);
+            return (body, rtf, isHtml);
         }
 
-        internal static string Description(dynamic appointment)
+        private static (string Body, bool IsHtml) Description(dynamic appointment, string body)
         {
-            string body = (string)appointment.Body ?? string.Empty;
             try
             {
                 int format = (int)appointment.BodyFormat;
@@ -717,7 +773,7 @@ namespace IwoBridge.Outlook
                     string html = (string)appointment.HTMLBody;
                     if (!string.IsNullOrWhiteSpace(html) && (format == OlFormatHtml || EventBody.LooksLikeHtml(html)))
                     {
-                        return html;
+                        return (html, true);
                     }
                 }
             }
@@ -727,12 +783,12 @@ namespace IwoBridge.Outlook
             {
             }
 
-            return body;
+            return (body, false);
         }
 
-        private static byte[]? RtfBody(dynamic appointment)
-
+        internal static byte[]? ReadRtf(object item)
         {
+            dynamic appointment = item;
             try
             {
                 if (appointment.RTFBody is byte[] rtf && rtf.Length > 0)
@@ -750,7 +806,7 @@ namespace IwoBridge.Outlook
             try
             {
                 accessor = appointment.PropertyAccessor;
-                return accessor.GetProperty(RtfCompressedProp) as byte[];
+                return accessor.GetProperty(OutlookProperties.RtfCompressed) as byte[];
             }
 #pragma warning disable CA1031 // Нет 0x1009 — остаётся текст Body.
             catch (Exception ex) when (!OutlookSession.IsFatal(ex))
@@ -764,13 +820,17 @@ namespace IwoBridge.Outlook
             }
         }
 
-        private static string? TryContentId(dynamic attachment)
+        private static int? RenderingPosition(object attachment) =>
+            AttachmentProperty(() => OutlookProperties.ReadOptional(attachment, OutlookProperties.RenderingPosition)) is int offset && offset >= 0
+                ? offset : (int?)null;
+
+        internal static string? TryContentId(dynamic attachment)
         {
             dynamic? accessor = null;
             try
             {
                 accessor = attachment.PropertyAccessor;
-                return NormalizeContentId(accessor.GetProperty(AttachContentIdProp));
+                return NormalizeContentId(accessor.GetProperty(OutlookProperties.ContentId));
             }
 #pragma warning disable CA1031 // Нет cid — обычный файл. Сбой Outlook не глотается.
             catch (Exception ex) when (!OutlookSession.IsFatal(ex))
@@ -788,7 +848,7 @@ namespace IwoBridge.Outlook
         /// Категории события или повторения. Строка Categories пуста — категорий нет (свойство Keywords тогда не
         /// читается). Иначе точный список — из Keywords; не прочиталось — строка, разделённая разделителем списка Windows.
         /// </summary>
-        private static IReadOnlyList<string> ReadCategories(dynamic item)
+        internal static IReadOnlyList<string> ReadCategories(dynamic item)
         {
             string text = (string)item.Categories ?? string.Empty;
             if (text.Trim().Length == 0)
@@ -800,7 +860,7 @@ namespace IwoBridge.Outlook
             try
             {
                 accessor = item.PropertyAccessor;
-                object value = accessor.GetProperty(KeywordsProp);
+                object value = accessor.GetProperty(OutlookProperties.Keywords);
                 if (value is Array names)
                 {
                     IReadOnlyList<string> exact = EventCategories.Normalize(names.OfType<string>());
@@ -922,13 +982,16 @@ namespace IwoBridge.Outlook
 
         private sealed class Row
         {
-            public Row(string entryId, string globalId, DateTime start, DateTime spanEnd)
+            public Row(string entryId, string globalId, DateTime start, DateTime spanEnd, bool checkMark)
             {
                 EntryId = entryId;
                 GlobalId = globalId;
                 Start = start;
                 SpanEnd = spanEnd < start ? start : spanEnd;
+                CheckMark = checkMark;
             }
+
+            public bool CheckMark { get; }
 
             public string EntryId { get; }
 

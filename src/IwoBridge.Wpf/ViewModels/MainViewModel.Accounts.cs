@@ -13,8 +13,6 @@ namespace IwoBridge.Wpf.ViewModels
     /// </summary>
     public sealed partial class MainViewModel : IAccountManager
     {
-        private const string NoTarget = "Приёмник не настроен";
-
         bool IAccountManager.CanChangeAccounts => _settings != null && !IsBusy;
 
         bool IAccountManager.CanAddMailbox => _mailboxStores != null;
@@ -120,7 +118,6 @@ namespace IwoBridge.Wpf.ViewModels
                             Copy.SetTarget(null);
                             ITargetSession? previous = _session;
                             _session = null;
-                            TargetLabel = NoTarget;
                             RebuildCleanupChoices();
                             previous?.Dispose();
                         });

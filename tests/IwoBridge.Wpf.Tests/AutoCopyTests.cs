@@ -135,6 +135,109 @@ namespace IwoBridge.Wpf.Tests
         }
 
         [Fact]
+        public async Task InternalServerError_WaitsAtLeastFifteenMinutes_EvenAfterResume_ThenRecovers()
+        {
+            var timer = new FakeTimer();
+            var clock = new DateTime(2026, 1, 20, 15, 0, 0);
+            TimeSpan elapsed = TimeSpan.Zero;
+            bool failed = true;
+            var auto = new AutoCopyViewModel(timer, null, () => Task.FromResult(failed
+                ? new AutoRunOutcome("Внутренняя ошибка Exchange", true, waitForServerRecovery: true)
+                : new AutoRunOutcome("изменений нет", false)), () => { }, true, 5, () => clock, () => elapsed);
+
+            await timer.FireAsync();
+
+            Assert.False(auto.IsPaused);
+            Assert.Equal(TimeSpan.FromMinutes(15), timer.Due);
+            clock = clock.AddHours(1); // Системное время перевели вперёд, реально прошло всего две минуты.
+            elapsed = elapsed.Add(TimeSpan.FromMinutes(2));
+            auto.SystemResumed();
+            Assert.Equal(TimeSpan.FromMinutes(13), timer.Due);
+            await timer.FireAsync(); // Даже ранний системный тик не должен начать новый запрос.
+            Assert.Equal(TimeSpan.FromMinutes(13), timer.Due);
+
+            clock = clock.AddMinutes(13);
+            elapsed = elapsed.Add(TimeSpan.FromMinutes(13));
+            failed = false;
+            await timer.FireAsync();
+            Assert.Equal(TimeSpan.FromMinutes(5), timer.Due);
+        }
+
+        [Fact]
+        public async Task InternalServerError_StopsAfterTwoConsecutiveItems()
+        {
+            (CopyViewModel vm, TestSession target, _, _) = Create(new[] { Item("a", 10), Item("b", 11), Item("c", 12) });
+            int writes = 0;
+            target.Copies.FailOn = _ => { writes++; return new InvalidOperationException("ErrorInternalServerError"); };
+            target.Fatal = _ => true;
+            target.InternalServerError = _ => true;
+
+            AutoRunOutcome outcome = await vm.RunScheduledAsync();
+
+            Assert.True(outcome.IsProblem);
+            Assert.False(outcome.NeedsAttention);
+            Assert.True(outcome.WaitForServerRecovery);
+            Assert.Equal(2, writes);
+            Assert.Empty(target.Copies.Copies);
+        }
+
+        [Fact]
+        public async Task CancellingAndTogglingSchedule_DoNotClearServerCooldown()
+        {
+            var timer = new FakeTimer();
+            TimeSpan elapsed = TimeSpan.Zero;
+            var outcome = new AutoRunOutcome("внутренняя ошибка", true, waitForServerRecovery: true);
+            using (var auto = new AutoCopyViewModel(timer, null, () => Task.FromResult(outcome), () => { }, true, 5,
+                elapsed: () => elapsed))
+            {
+                await timer.FireAsync();
+                elapsed = TimeSpan.FromMinutes(2);
+                auto.IsEnabled = false;
+                auto.IsEnabled = true;
+                Assert.Equal(TimeSpan.FromMinutes(13), timer.Due);
+
+                outcome = new AutoRunOutcome("остановлено", false, cancelled: true);
+                await auto.RunNowCommand.ExecuteAsync();
+                Assert.Equal(TimeSpan.FromMinutes(13), timer.Due);
+            }
+        }
+
+        [Fact]
+        public async Task InternalErrorThenTimeout_KeepsRecoveryPolicyAndReportsBothFailures()
+        {
+            (CopyViewModel vm, TestSession target, _, _) = Create(new[] { Item("a", 10), Item("b", 11), Item("c", 12) });
+            target.Copies.FailOn = item => item.SourceId == "a" ? new InvalidOperationException("внутренняя ошибка") : new TimeoutException("таймаут");
+            target.Fatal = _ => true;
+            target.InternalServerError = error => error is InvalidOperationException;
+
+            AutoRunOutcome outcome = await vm.RunScheduledAsync();
+
+            Assert.True(outcome.WaitForServerRecovery);
+            Assert.Contains("Нет подтверждённых изменений", vm.ResultText);
+            Assert.Contains("Не удалось (2)", vm.ResultText);
+            Assert.Contains("Событие b", vm.ResultText);
+            Assert.DoesNotContain("Событие c", vm.ResultText);
+        }
+
+        [Fact]
+        public async Task DisposeDuringRun_DoesNotRearmTimerOrNotify()
+        {
+            var timer = new FakeTimer();
+            var completion = new TaskCompletionSource<AutoRunOutcome>();
+            var auto = new AutoCopyViewModel(timer, null, () => completion.Task, () => { }, true, 5);
+            int notifications = 0;
+            auto.Problem += (_, _) => notifications++;
+            Task running = auto.RunNowCommand.ExecuteAsync();
+            auto.Dispose();
+
+            completion.SetResult(new AutoRunOutcome("таймаут", true));
+            await running;
+
+            Assert.False(timer.Armed);
+            Assert.Equal(0, notifications);
+        }
+
+        [Fact]
         public async Task SameProblem_NotifiedOnce_NewProblemNotifiedAgain()
         {
             var timer = new FakeTimer();
@@ -300,6 +403,30 @@ namespace IwoBridge.Wpf.Tests
             Assert.Contains("Петров", outcome.Summary);
             Assert.Empty(target.Copies.Copies); // свой календарь в чужой ящик молча не ушёл
             Assert.Equal("ID-P", store.Current.OutlookCalendarKey);
+        }
+
+        [Fact]
+        public async Task IncompleteSource_RunReportsProblemAndDoesNotDeleteCopies()
+        {
+            SourceItem item = Item("first", 10);
+            (CopyViewModel vm, TestSession target, _, _) = Create(item);
+            Assert.False((await vm.RunScheduledAsync()).IsProblem);
+            var unavailable = new TestSession(new InMemoryCalendar(Array.Empty<InMemoryEvent>()))
+            {
+                SourceCalendar = new InMemorySource("тестовый источник", Array.Empty<SourceItem>())
+                {
+                    IncompleteReason = "Не прочиталось вложение.",
+                },
+                TargetLabel = CopyViewModelTests.SourceMailbox,
+            };
+            vm.SetEwsSource(unavailable);
+
+            AutoRunOutcome outcome = await vm.RunScheduledAsync();
+
+            Assert.True(outcome.IsProblem);
+            Assert.False(vm.ResultIsSuccess);
+            Assert.Contains("Не прочиталось вложение", vm.ResultText);
+            Assert.Single(target.Copies.Copies);
         }
 
         [Fact]

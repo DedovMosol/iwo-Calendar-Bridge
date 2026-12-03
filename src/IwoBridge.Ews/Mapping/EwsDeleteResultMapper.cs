@@ -9,6 +9,16 @@ namespace IwoBridge.Ews.Mapping
     /// </summary>
     public static class EwsDeleteResultMapper
     {
+        internal static DeleteResult Map(ServiceResponse response)
+        {
+            if (response.Result != ServiceResult.Success && response.ErrorCode == ServiceError.ErrorTooManyObjectsOpened)
+            {
+                return DeleteResult.Failed(response.ErrorCode.ToString(), EwsErrorMapper.ItemError(response));
+            }
+
+            return Map(response.Result, response.ErrorCode);
+        }
+
         public static DeleteResult Map(ServiceResult result, ServiceError errorCode)
         {
             switch (errorCode)

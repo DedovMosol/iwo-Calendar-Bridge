@@ -15,34 +15,43 @@
             <!-- Шаг 1. Откуда, куда, за какой период -->
             <Border Style="{StaticResource Card}">
                 <StackPanel>
-                    <!-- Заголовок и «куда» — одной строкой: приёмник один, меняется ссылкой рядом или в «Учётных записях». -->
-                    <WrapPanel Margin="0,0,0,4">
-                        <TextBlock Style="{StaticResource SectionText}" Text="1. Откуда и куда" Margin="0,0,20,4" VerticalAlignment="Center" />
-                        <TextBlock VerticalAlignment="Center" Margin="0,0,10,4" TextWrapping="Wrap"
-                                   ToolTip="Приёмник — куда копировать. Программа работает только со своими копиями, ваши события остаются как есть.">
-                            <Run Text="Куда:" Foreground="{DynamicResource MutedTextBrush}" /> <Run Text="{Binding TargetLabel, Mode=OneWay}" FontWeight="SemiBold" />
-                        </TextBlock>
-                        <TextBlock VerticalAlignment="Center" Margin="0,0,10,4" Foreground="{DynamicResource MutedTextBrush}"
+                    <WrapPanel Margin="0,0,0,4" IsEnabled="{Binding IsIdle}">
+                        <TextBlock Style="{StaticResource SectionText}" Text="1. Откуда и куда" Margin="0,0,16,4" VerticalAlignment="Center" />
+                        <TextBlock Text="Куда:" Margin="0,0,8,4" VerticalAlignment="Center" Foreground="{DynamicResource MutedTextBrush}" />
+                        <RadioButton GroupName="Destination" IsChecked="{Binding UseEwsTarget}" Content="EWS" Margin="0,0,8,4"
+                                     VerticalAlignment="Center" AutomationProperties.AutomationId="TargetEws" />
+                        <RadioButton GroupName="Destination" IsChecked="{Binding UseOutlookTarget}" IsEnabled="{Binding OutlookAvailable}"
+                                     Content="Outlook" Margin="0,0,12,4" VerticalAlignment="Center" AutomationProperties.AutomationId="TargetOutlook"
+                                     ToolTip="Другой календарь в том же классическом Outlook; без EWS-запросов Bridge" />
+                        <StackPanel Orientation="Horizontal" Margin="0,0,0,4" Visibility="{Binding UseEwsTarget, Converter={StaticResource VisibleWhen}}">
+                            <TextBlock VerticalAlignment="Center" Text="{Binding EwsTargetLabel}" TextTrimming="CharacterEllipsis" MaxWidth="340"
+                                       Foreground="{DynamicResource MutedTextBrush}" ToolTip="{Binding EwsTargetLabel}" Margin="0,0,8,0" />
+                            <Button VerticalAlignment="Center"
+                                    Command="{Binding DataContext.EditConnectionCommand, RelativeSource={RelativeSource AncestorType=Window}}"
+                                    Visibility="{Binding DataContext.CanEditConnections, RelativeSource={RelativeSource AncestorType=Window}, Converter={StaticResource VisibleWhen}}"
+                                    AutomationProperties.AutomationId="EditTargetButton" ToolTip="Настройки приёмника EWS">
+                                <Button.Style>
+                                    <Style TargetType="Button" BasedOn="{StaticResource LinkButton}">
+                                        <Setter Property="Content" Value="изменить…" />
+                                        <Style.Triggers>
+                                            <DataTrigger Binding="{Binding HasEwsTarget}" Value="False">
+                                                <Setter Property="Content" Value="настроить…" />
+                                            </DataTrigger>
+                                        </Style.Triggers>
+                                    </Style>
+                                </Button.Style>
+                            </Button>
+                        </StackPanel>
+                        <ComboBox Width="290" Margin="0,0,0,4" DisplayMemberPath="Label"
+                                  Visibility="{Binding UseOutlookTarget, Converter={StaticResource VisibleWhen}}"
+                                  ItemsSource="{Binding OutlookTargets}" SelectedItem="{Binding OutlookTarget}"
+                                  AutomationProperties.Name="Календарь-приёмник Outlook" AutomationProperties.AutomationId="OutlookTargetCalendar"
+                                  ToolTip="Выберите другую папку открытого Outlook. Если общего календаря нет, откройте его в Outlook и нажмите «Обновить» ниже." />
+                        <TextBlock VerticalAlignment="Center" Margin="8,0,0,4" Foreground="{DynamicResource MutedTextBrush}"
                                    Visibility="{Binding HasTarget, Converter={StaticResource VisibleWhen}}"
-                                   ToolTip="Часовой пояс календаря приёмника: в нём считаются даты периода и время копий">
-                            <Run Text="пояс" /> <Run Text="{Binding TimeZoneText, Mode=OneWay}" />
+                                   ToolTip="В этом часовом поясе считаются даты периода">
+                            <Run Text="пояс " /><Run Text="{Binding TimeZoneText, Mode=OneWay}" />
                         </TextBlock>
-                        <Button VerticalAlignment="Center" Margin="0,0,0,4"
-                                Command="{Binding DataContext.EditConnectionCommand, RelativeSource={RelativeSource AncestorType=Window}}"
-                                Visibility="{Binding DataContext.CanEditConnections, RelativeSource={RelativeSource AncestorType=Window}, Converter={StaticResource VisibleWhen}}"
-                                AutomationProperties.AutomationId="EditTargetButton"
-                                ToolTip="Сервер Exchange по EWS, ящик, учётная запись, пароль, часовой пояс календаря приёмника">
-                            <Button.Style>
-                                <Style TargetType="Button" BasedOn="{StaticResource LinkButton}">
-                                    <Setter Property="Content" Value="изменить…" />
-                                    <Style.Triggers>
-                                        <DataTrigger Binding="{Binding HasTarget}" Value="False">
-                                            <Setter Property="Content" Value="настроить…" />
-                                        </DataTrigger>
-                                    </Style.Triggers>
-                                </Style>
-                            </Button.Style>
-                        </Button>
                     </WrapPanel>
 
                     <Grid IsEnabled="{Binding IsIdle}">
@@ -51,6 +60,7 @@
                             <ColumnDefinition Width="*" />
                         </Grid.ColumnDefinitions>
                         <Grid.RowDefinitions>
+                            <RowDefinition Height="Auto" />
                             <RowDefinition Height="Auto" />
                             <RowDefinition Height="Auto" />
                             <RowDefinition Height="Auto" />
@@ -95,7 +105,7 @@
                             <TextBlock Style="{StaticResource FieldErrorText}" Margin="26,0,0,2" views:Announce.Text="{Binding OutlookError}"
                                        AutomationProperties.LiveSetting="Polite" />
                             <WrapPanel Margin="0,2,0,0">
-                                <RadioButton GroupName="Source" IsChecked="{Binding UseEws}" Content="_Сервер по EWS:" Margin="0,0,8,0"
+                                <RadioButton GroupName="Source" IsChecked="{Binding UseEws}" IsEnabled="{Binding UseEwsTarget}" Content="_Сервер по EWS:" Margin="0,0,8,0"
                                              VerticalAlignment="Center" AutomationProperties.AutomationId="SourceEws"
                                              ToolTip="Календарь на другом сервере Exchange — подключение «Источник по EWS» (ссылка рядом или «Учётные записи…» вверху окна)" />
                                 <TextBlock VerticalAlignment="Center" TextWrapping="Wrap" Text="{Binding EwsSourceLabel}" Margin="0,0,10,0"
@@ -256,7 +266,8 @@
                     </StackPanel>
                 </Border>
 
-                <Border Visibility="{Binding HasResult, Converter={StaticResource VisibleWhen}}">
+                <Border AutomationProperties.AutomationId="CopyResultPanel" IsVisibleChanged="RevealOutput"
+                        Visibility="{Binding HasResult, Converter={StaticResource VisibleWhen}}">
                     <Border.Style>
                         <Style TargetType="Border" BasedOn="{StaticResource InfoBanner}">
                             <Style.Triggers>
@@ -280,6 +291,7 @@
 
             <!-- Шаг 2. Что будет сделано; внизу карточки — копирование выбранного. -->
             <Border Style="{StaticResource Card}" Margin="0" views:FillPanel.Fill="True" MinHeight="280"
+                    AutomationProperties.AutomationId="CopyPreviewPanel" IsVisibleChanged="RevealOutput"
                     Visibility="{Binding HasPreview, Converter={StaticResource VisibleWhen}}">
                 <Grid>
                     <Grid.RowDefinitions>

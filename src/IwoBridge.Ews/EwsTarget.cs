@@ -1,6 +1,8 @@
 using System;
+using System.Globalization;
 using System.Linq;
 using System.Net;
+using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
 using IwoBridge.Core.Configuration;
@@ -37,7 +39,8 @@ namespace IwoBridge.Ews
     public sealed class EwsTarget : IDisposable
     {
         private readonly Endpoint[] _endpoints;
-        private int _disposed;
+        private readonly ActiveEndpoint _active;
+        private readonly EwsSource _source;
 
         /// <summary>
         /// Подключение по адресам профиля: основному и, если задан, резервному (<see cref="ConnectionProfile.Endpoints"/>).
@@ -72,18 +75,18 @@ namespace IwoBridge.Ews
 
             // Чтение — в UTC; запись событий — в поясе календаря ящика (CalendarZones). У обоих каналов те же
             // группы соединений адресов, поэтому и та же проверка сертификата.
-            var active = new ActiveEndpoint();
+            _active = new ActiveEndpoint(TimeSpan.FromMinutes(2), CloseOwnConnections);
             var read = new EwsChannel(
-                _endpoints.Select(e => factory.Create(profile.ForEndpoint(e.Settings), credentials, e.ConnectionGroup)).ToArray(), retry, active);
+                _endpoints.Select(e => factory.Create(profile.ForEndpoint(e.Settings), credentials, e.ConnectionGroup)).ToArray(), retry, _active);
             TimeZoneInfo calendarZone = CalendarZones.ForOffset(profile.TimeZone.Offset);
             var write = new EwsChannel(
-                _endpoints.Select(e => factory.Create(profile.ForEndpoint(e.Settings), credentials, e.ConnectionGroup, calendarZone)).ToArray(), retry, active);
+                _endpoints.Select(e => factory.Create(profile.ForEndpoint(e.Settings), credentials, e.ConnectionGroup, calendarZone)).ToArray(), retry, _active);
 
             ReadChannel = read;
             Calendar = new EwsCalendarGateway(read, calendar);
             CopyTarget = new EwsCopyTarget(read, write, calendar, Calendar, calendarZone);
             string mailbox = profile.MailboxAddress ?? credentials.UserName;
-            Source = new EwsSource(mailbox + " на " + ServerAddress.ToDisplay(profile.EwsUrl), read, calendar, Calendar, mailboxCalendar: mailboxCalendar);
+            _source = new EwsSource(mailbox + " на " + ServerAddress.ToDisplay(profile.EwsUrl), read, calendar, Calendar, mailboxCalendar: mailboxCalendar);
             WrittenCopies = new EwsSource("копии", read, calendar, Calendar, includeBridgeCopies: true, mailboxCalendar: mailboxCalendar);
             foreach (Endpoint endpoint in _endpoints)
             {
@@ -101,10 +104,10 @@ namespace IwoBridge.Ews
         public ICopyTarget CopyTarget { get; }
 
         /// <summary>Этот календарь как источник копирования (только чтение; копии моста не читаются).</summary>
-        public ISourceCalendar Source { get; }
+        public ISourceCalendar Source => _source;
 
         /// <summary>Всё в календаре вместе с копиями моста — чтобы живые тесты сверили записанное.</summary>
-        internal ISourceCalendar WrittenCopies { get; }
+        internal EwsSource WrittenCopies { get; }
 
         /// <summary>Ошибка всего подключения — копирование на ней останавливается (<see cref="ErrorClassifier.StopsBatch"/>).</summary>
         public static bool StopsBatch(Exception exception) => ErrorClassifier.StopsBatch(Classify(exception));
@@ -161,6 +164,11 @@ namespace IwoBridge.Ews
             }
 
             var text = new System.Text.StringBuilder();
+            if (OperationStep.Of(exception) is string step)
+            {
+                text.Append("Этап: ").Append(step).Append(". ");
+            }
+
             int depth = 0;
             for (Exception? current = exception; current != null && depth < 8; current = current.InnerException, depth++)
             {
@@ -169,11 +177,20 @@ namespace IwoBridge.Ews
                     text.Append("\n← ");
                 }
 
-                text.Append(current.GetType().Name).Append(": ").Append(current.Message);
+                text.Append(current.GetType().Name);
                 switch (current)
                 {
-                    case Microsoft.Exchange.WebServices.Data.ServiceResponseException sre:
+                    case ServiceResponseException sre:
                         text.Append(" [код EWS: ").Append(sre.ErrorCode).Append(']');
+                        break;
+                    case EwsItemErrorException item:
+                        text.Append(" [код EWS: ").Append(item.ErrorCode).Append(']');
+                        break;
+                    case COMException com:
+                        text.Append(" [HRESULT: 0x").Append(com.HResult.ToString("X8", CultureInfo.InvariantCulture)).Append(']');
+                        break;
+                    case System.Net.Sockets.SocketException socket:
+                        text.Append(" [сокет: ").Append(socket.SocketErrorCode).Append(']');
                         break;
                     case WebException web:
                         text.Append(" [соединение: ").Append(web.Status);
@@ -192,6 +209,8 @@ namespace IwoBridge.Ews
                         text.Append(']');
                         break;
                 }
+
+                text.Append(": ").Append(current.Message);
             }
 
             return text.ToString();
@@ -200,17 +219,22 @@ namespace IwoBridge.Ews
         /// <summary>Снимает проверку сертификата подключения с учёта и закрывает его соединения. Повторный вызов безопасен.</summary>
         public void Dispose()
         {
-            if (Interlocked.Exchange(ref _disposed, 1) != 0)
+            _active.CloseWhenIdle(() =>
             {
-                return;
-            }
+                _source.ClearAttachmentCache();
+                WrittenCopies.ClearAttachmentCache();
+                foreach (Endpoint endpoint in _endpoints)
+                {
+                    TlsTrustRegistry.Unregister(endpoint.ConnectionGroup);
+                }
+            });
+        }
 
+        private void CloseOwnConnections()
+        {
             foreach (Endpoint endpoint in _endpoints)
             {
-                TlsTrustRegistry.Unregister(endpoint.ConnectionGroup);
-
-                // Точка обслуживания та же, что у запросов EWS: через системный прокси (если адрес не в исключениях) —
-                // точка прокси, иначе соединения остались бы открытыми до истечения простоя.
+                // Тот же ServicePoint, что использует EWS. Закрываем только нашу уникальную группу, не все соединения сервера.
                 ServicePointManager.FindServicePoint(endpoint.Settings.EwsUrl, WebRequest.DefaultWebProxy).CloseConnectionGroup(endpoint.ConnectionGroup);
             }
         }

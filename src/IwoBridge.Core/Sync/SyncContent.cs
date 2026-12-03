@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Globalization;
+using System.IO;
 using System.Linq;
 using System.Security.Cryptography;
 using System.Text;
@@ -37,14 +38,27 @@ namespace IwoBridge.Core.Sync
         /// <param name="contentId">
         /// Идентификатор картинки, вставленной в HTML-описание (ссылка <c>cid:</c>); <c>null</c> — обычное вложение.
         /// </param>
-        public AttachmentContent(string name, byte[] content, string? contentId = null)
+        /// <param name="renderingPosition">Позиция файла в RTF (с нуля); <c>null</c> — без позиции.</param>
+        /// <param name="isEmbeddedObject">Файл содержит исходный встроенный объект, а не обычное вложение.</param>
+        /// <param name="isInlinePicture">Источник указал, что CID используется внутри оформления, а не только как метка файла.</param>
+        public AttachmentContent(string name, byte[] content, string? contentId = null, int? renderingPosition = null,
+            bool isEmbeddedObject = false, bool isInlinePicture = false)
         {
             Name = string.IsNullOrWhiteSpace(name) ? "attachment" : name;
             Content = content ?? throw new ArgumentNullException(nameof(content));
             ContentId = string.IsNullOrEmpty(contentId) ? null : contentId;
+            RenderingPosition = renderingPosition >= 0 ? renderingPosition : null;
+            IsEmbeddedObject = isEmbeddedObject;
+            IsInlinePicture = isInlinePicture;
         }
 
         public string? ContentId { get; }
+
+        public bool IsInlinePicture { get; }
+
+        public bool IsEmbeddedObject { get; }
+
+        public int? RenderingPosition { get; }
 
         public string Name { get; }
 
@@ -78,8 +92,10 @@ namespace IwoBridge.Core.Sync
             IEnumerable<SyncAttachment>? attachments = null,
             string? sensitivity = null,
             string? richBody = null,
-            IEnumerable<string>? categories = null)
+            IEnumerable<string>? categories = null,
+            bool bodyIsHtml = false)
         {
+            BodyIsHtml = bodyIsHtml;
             RichBody = richBody ?? string.Empty;
             Categories = EventCategories.Ordered(EventCategories.Normalize(categories)).ToArray();
             Subject = subject ?? string.Empty;
@@ -107,6 +123,8 @@ namespace IwoBridge.Core.Sync
 
         /// <summary>Текст описания: переводы строк приведены к \n, пробелы в концах строк и текста убраны.</summary>
         public string Body { get; }
+
+        private bool BodyIsHtml { get; }
 
         public DateTime StartUtc { get; }
 
@@ -151,57 +169,94 @@ namespace IwoBridge.Core.Sync
         {
             get
             {
-                var text = new StringBuilder();
-                Field(text, Subject);
-                Field(text, Location);
-                Field(text, Body);
-                Field(text, StartUtc.Ticks.ToString(CultureInfo.InvariantCulture));
-                Field(text, EndUtc.Ticks.ToString(CultureInfo.InvariantCulture));
-                Field(text, IsAllDay ? "1" : "0");
-                Field(text, BusyStatus);
-                Field(text, Sensitivity);
-                Field(text, Recurrence);
-                Field(text, Exceptions.Count.ToString(CultureInfo.InvariantCulture));
-                foreach (string exception in Exceptions)
-                {
-                    Field(text, exception);
-                }
-
-                Field(text, Attachments.Count.ToString(CultureInfo.InvariantCulture));
-                foreach (SyncAttachment attachment in Attachments)
-                {
-                    Field(text, attachment.Name);
-                    Field(text, attachment.Length.ToString(CultureInfo.InvariantCulture));
-                    Field(text, attachment.ContentSha256);
-                }
-
-                if (RichBody.Length > 0)
-                {
-                    Field(text, "rtf");
-                    Field(text, RichBody);
-                }
-
-                if (Categories.Count > 0)
-                {
-                    Field(text, "categories");
-                    Field(text, Categories.Count.ToString(CultureInfo.InvariantCulture));
-                    foreach (string category in Categories)
-                    {
-                        Field(text, category);
-                    }
-                }
-
+                // Тот же UTF-8 и длины полей v1, но без копии всего описания в StringBuilder и большом массиве байтов.
                 using (var sha = SHA256.Create())
                 {
-                    byte[] digest = sha.ComputeHash(Encoding.UTF8.GetBytes(text.ToString()));
+                    byte[] digest;
+                    if (Body.Length <= 4096 && Exceptions.Count == 0 && Subject.Length <= 1024 && Location.Length <= 1024
+                        && Attachments.Count <= 4 && Categories.Count <= 4)
+                    {
+                        // Для обычного события не заводим буферы потокового кодировщика.
+                        using (var text = new StringWriter(CultureInfo.InvariantCulture))
+                        {
+                            WriteFields(text);
+                            digest = sha.ComputeHash(Utf8NoBom.GetBytes(text.ToString()));
+                        }
+                    }
+                    else
+                    {
+                        using (var stream = new CryptoStream(Stream.Null, sha, CryptoStreamMode.Write))
+                        {
+                            using (var text = new StreamWriter(stream, Utf8NoBom, 4096, leaveOpen: true))
+                            {
+                                WriteFields(text);
+                            }
+
+                            stream.FlushFinalBlock();
+                            digest = sha.Hash;
+                        }
+                    }
+
                     return HashVersion + ":" + string.Concat(digest.Select(b => b.ToString("X2", CultureInfo.InvariantCulture)));
                 }
             }
         }
 
-        private static void Field(StringBuilder text, string value)
+        private static readonly Encoding Utf8NoBom = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false);
+
+        private void WriteFields(TextWriter text)
         {
-            text.Append(value.Length.ToString(CultureInfo.InvariantCulture)).Append(':').Append(value).Append(';');
+            Field(text, Subject);
+            Field(text, Location);
+            Field(text, Body);
+            Field(text, StartUtc.Ticks.ToString(CultureInfo.InvariantCulture));
+            Field(text, EndUtc.Ticks.ToString(CultureInfo.InvariantCulture));
+            Field(text, IsAllDay ? "1" : "0");
+            Field(text, BusyStatus);
+            Field(text, Sensitivity);
+            Field(text, Recurrence);
+            Field(text, Exceptions.Count.ToString(CultureInfo.InvariantCulture));
+            foreach (string exception in Exceptions)
+            {
+                Field(text, exception);
+            }
+
+            Field(text, Attachments.Count.ToString(CultureInfo.InvariantCulture));
+            foreach (SyncAttachment attachment in Attachments)
+            {
+                Field(text, attachment.Name);
+                Field(text, attachment.Length.ToString(CultureInfo.InvariantCulture));
+                Field(text, attachment.ContentSha256);
+            }
+
+            if (BodyIsHtml)
+            {
+                Field(text, "html");
+            }
+
+            if (RichBody.Length > 0)
+            {
+                Field(text, "rtf");
+                Field(text, RichBody);
+            }
+
+            if (Categories.Count > 0)
+            {
+                Field(text, "categories");
+                Field(text, Categories.Count.ToString(CultureInfo.InvariantCulture));
+                foreach (string category in Categories)
+                {
+                    Field(text, category);
+                }
+            }
+        }
+
+        private static void Field(TextWriter text, string value)
+        {
+            text.Write(value.Length.ToString(CultureInfo.InvariantCulture));
+            text.Write(':');
+            text.Write(value);
+            text.Write(';');
         }
 
         private static string NormalizeBody(string? body)

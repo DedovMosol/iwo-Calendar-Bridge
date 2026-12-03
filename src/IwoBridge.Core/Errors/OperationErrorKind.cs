@@ -53,5 +53,11 @@ namespace IwoBridge.Core.Errors
 
         /// <summary>Прочее, не распознанное адаптером.</summary>
         Unknown,
+
+        /// <summary>Внутренняя ошибка Exchange: исход записи не подтверждён, причина — в журнале сервера.</summary>
+        ServerInternalError,
+
+        /// <summary>Exchange явно отклонил запрос из-за лимита открытых объектов Store.</summary>
+        StoreResourceLimit,
     }
 }

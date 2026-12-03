@@ -17,8 +17,8 @@ using IwoBridge.Wpf.Text;
 namespace IwoBridge.Wpf.ViewModels
 {
     /// <summary>
-    /// Экран копирования «откуда → куда»: источник (Outlook этого компьютера или сервер по EWS) → приёмник (подключение
-    /// по EWS) за период. Предпросмотр показывает каждое действие (создать, перезаписать, удалить копию) с флажком —
+    /// Экран копирования «откуда → куда»: приёмник EWS или другой календарь открытого Outlook.
+    /// Предпросмотр показывает каждое действие (создать, перезаписать, удалить копию) с флажком —
     /// человек выбирает, что выполнить. Затем подтверждение, ход работы с остановкой и итог со сбоями по событиям.
     ///
     /// Правила, которые держит модель:
@@ -92,14 +92,18 @@ namespace IwoBridge.Wpf.ViewModels
             _log = log;
             // «Сегодня» — в поясе календаря приёмника: от него считаются границы периода, и около полуночи дата
             // компьютера в другом поясе сдвинула бы скользящий период на день.
-            _today = today ?? (() => _target is null ? DateTime.Today : _target.TimeZone.UtcToLocal(DateTime.UtcNow).Date);
+            _today = today ?? (() => UseOutlookTarget || _target is null
+                ? DateTime.Today
+                : _target.TimeZone.UtcToLocal(DateTime.UtcNow).Date);
             _settingsStore = settings;
             _otherBusy = otherBusy ?? (() => false);
 
             // Сохранённое: источник, календарь Outlook, правило личных, период (скользящий — дни назад и вперёд от сегодня).
             // По умолчанию — от месяца назад до трёх месяцев вперёд: недавнее и ближайшее, что видно в календаре.
             CopySettings saved = settings?.Load() ?? new CopySettings();
-            _sourceKind = OutlookAvailable && saved.FromOutlook ? SourceKind.Outlook : SourceKind.Ews;
+            _useOutlookTarget = saved.ToOutlook;
+            _savedOutlookTargetKey = saved.OutlookTargetKey;
+            _sourceKind = _useOutlookTarget || (OutlookAvailable && saved.FromOutlook) ? SourceKind.Outlook : SourceKind.Ews;
             _savedCalendar = saved.OutlookCalendar;
             _savedCalendarKey = saved.OutlookCalendarKey;
             _savedOwner = saved.OutlookOwner;
@@ -129,7 +133,8 @@ namespace IwoBridge.Wpf.ViewModels
             SetThisYearCommand = new RelayCommand(() => SetPeriod(new DateTime(_today().Year, 1, 1), new DateTime(_today().Year, 12, 31)), () => !_isBusy);
             SetAllTimeCommand = new RelayCommand(() => IsAllTime = true, () => !_isBusy && !_allTime);
             ChooseDatesCommand = new RelayCommand(() => IsAllTime = false, () => !_isBusy && _allTime);
-            Auto = new AutoCopyViewModel(timer ?? new InertTimer(), autostart, RunScheduledAsync, SaveSettings, saved.AutoCopy, saved.IntervalMinutes);
+            bool enableAuto = saved.AutoCopy && (!UseOutlookTarget || CanStartHiddenWithOutlook);
+            Auto = new AutoCopyViewModel(timer ?? new InertTimer(), autostart, RunScheduledAsync, SaveSettings, enableAuto, saved.IntervalMinutes);
         }
 
         /// <summary>Автокопирование «раз в N» — расписание; запуск — <see cref="RunScheduledAsync"/>.</summary>
@@ -168,31 +173,32 @@ namespace IwoBridge.Wpf.ViewModels
 
             // Запуск не выполнен по причине (нет приёмника, календаря, источника) — тоже в журнал: видно, почему не копировалось.
             AutoRunOutcome NotRun(AutoRunOutcome outcome) =>
-                RecordAuto(outcome, DateTime.UtcNow, SelectedSource?.Label, _target?.TargetLabel ?? "приёмник не настроен", string.Empty, null, false);
+                RecordAuto(outcome, DateTime.UtcNow, SelectedSource?.Label, TargetLabel, string.Empty, null, false);
 
-            ITargetSession? target = _target;
-            if (target is null)
+            if (UseEwsTarget && _target is null)
             {
                 return NotRun(new AutoRunOutcome("приёмник не настроен", isProblem: true));
             }
 
             if (_sourceKind == SourceKind.Outlook)
             {
+                int scheduleRevision = Auto.ScheduleRevision;
+                bool viaOutlook = UseOutlookTarget;
+                ITargetSession? ewsTarget = _target;
                 // Список — заново перед каждым запуском: Outlook мог открыться позже программы (запуск с Windows) или
                 // быть перезапущен. Выбранный календарь не подменяется другим: не нашёлся — запуск не выполняется.
                 await RefreshOutlookAsync(substitute: false).ConfigureAwait(true);
 
-                // Пока Outlook отдавал список, человек мог начать другую операцию или открыть окно («Учётные записи…»,
-                // «Скопировать?»): проверка повторяется, а приёмник берётся заново — его могли сменить.
+                // Не применяем результат отложенного запуска после отмены расписания или смены маршрута.
+                if (Auto.ScheduleRevision != scheduleRevision || _sourceKind != SourceKind.Outlook || UseOutlookTarget != viaOutlook
+                    || (!viaOutlook && !ReferenceEquals(ewsTarget, _target)))
+                {
+                    return new AutoRunOutcome("пропущено: изменилось расписание или направление", isProblem: false, skipped: true);
+                }
+
                 if (_isBusy || _otherBusy() || _dialogs.IsShowingDialog)
                 {
                     return new AutoRunOutcome("пропущено: идёт другая операция", isProblem: false, skipped: true);
-                }
-
-                target = _target;
-                if (target is null)
-                {
-                    return NotRun(new AutoRunOutcome("приёмник не настроен", isProblem: true));
                 }
 
                 if (_outlookCalendar is null)
@@ -215,6 +221,13 @@ namespace IwoBridge.Wpf.ViewModels
                 return NotRun(new AutoRunOutcome(sameMailbox, isProblem: true, needsAttention: true));
             }
 
+            ICopyDestination? target = OpenDestination();
+            if (target is null)
+            {
+                return NotRun(new AutoRunOutcome(UseOutlookTarget
+                    ? "выбранный календарь-приёмник не найден в Outlook" : "приёмник не настроен", isProblem: true));
+            }
+
             // Скользящий период: те же дни назад и вперёд — от сегодняшней даты; поля периода на экране сдвигаются тоже.
             CopySettings settings = CurrentSettings();
             (DateTime first, DateTime last) = settings.Window(_today());
@@ -229,7 +242,7 @@ namespace IwoBridge.Wpf.ViewModels
         }
 
         private async Task<AutoRunOutcome> AutoCoreAsync(
-            ITargetSession target, ISourceCalendar source, CopySettings settings, DateTime startUtc, DateTime endUtc, string period)
+            ICopyDestination target, ISourceCalendar source, CopySettings settings, DateTime startUtc, DateTime endUtc, string period)
         {
             DateTime started = DateTime.UtcNow;
             string stamp = DateTime.Now.ToString("HH:mm", RussianText.Culture);
@@ -240,16 +253,17 @@ namespace IwoBridge.Wpf.ViewModels
             try
             {
                 var runner = new CopyRunner(source, target.CopyTarget, target.StopsBatch, settings.PrivateEvents, target.NeedsAttention);
-                (CopyPreview _, CopyResult done) = await runner.SyncAsync(startUtc, endUtc, NewProgress(), _cancellation!.Token).ConfigureAwait(true);
+                (CopyPreview preview, CopyResult done) = await runner.SyncAsync(startUtc, endUtc, NewProgress(), _cancellation!.Token).ConfigureAwait(true);
                 result = done;
-                ShowResult(done, target);
+                string? incompleteSource = preview.Plan.DeletesSuppressedReason;
+                ShowResult(done, target, incompleteSource);
                 ResultTitle = "Автокопирование в " + stamp + ": " + (ResultTitle ?? string.Empty).ToLower(RussianText.Culture);
-                outcome = AutoOutcome(done, target);
+                outcome = AutoOutcome(done, target, incompleteSource);
                 cancelled = done.Cancelled;
             }
             catch (OperationCanceledException)
             {
-                outcome = new AutoRunOutcome("остановлено", isProblem: false);
+                outcome = new AutoRunOutcome("остановлено", isProblem: false, cancelled: true);
                 cancelled = true;
             }
 #pragma warning disable CA1031 // Ошибка показывается и попадает в уведомление; расписание продолжается.
@@ -257,7 +271,7 @@ namespace IwoBridge.Wpf.ViewModels
 #pragma warning restore CA1031
             {
                 Error = DescribeError(ex, target);
-                outcome = new AutoRunOutcome(Error.Title, isProblem: true, needsAttention: target.NeedsAttention(ex));
+                outcome = ConnectionOutcome(target, ex, Error.Title);
             }
             finally
             {
@@ -267,23 +281,44 @@ namespace IwoBridge.Wpf.ViewModels
             return RecordAuto(outcome, started, source.Label, target.TargetLabel, period, result, cancelled, OperationHistory.Details(ResultText, Error));
         }
 
-        private static AutoRunOutcome AutoOutcome(CopyResult result, ITargetSession target)
+        private static AutoRunOutcome AutoOutcome(CopyResult result, ICopyDestination target, string? incompleteSource)
         {
             if (result.RefusedReason != null)
             {
                 return new AutoRunOutcome("не выполнено — " + result.RefusedReason + " Откройте программу и проверьте план вручную.", isProblem: true);
             }
 
+            bool waitForServerRecovery = result.Failures.Any(f => target.IsInternalServerError(f.Exception));
             if (result.Fatal != null)
             {
-                return new AutoRunOutcome(target.Describe(result.Fatal).Title, isProblem: true, needsAttention: target.NeedsAttention(result.Fatal));
+                return ConnectionOutcome(target, result.Fatal, target.Describe(result.Fatal).Title, waitForServerRecovery);
             }
 
-            string done = result.Done == 0 ? "изменений нет" : CopyTexts.DescribeDone(result).TrimEnd('.').ToLower(RussianText.Culture);
-            return result.Failures.Count == 0
-                ? new AutoRunOutcome(done, isProblem: false)
-                : new AutoRunOutcome(done + ", не удалось: " + RussianText.Number(result.Failures.Count), isProblem: true);
+            if (result.Cancelled && result.Failures.Count == 0)
+            {
+                return new AutoRunOutcome("остановлено", isProblem: false, cancelled: true);
+            }
+
+            string done = result.Done == 0 && result.Failures.Count == 0
+                ? incompleteSource == null ? "изменений нет" : "нет подтверждённых изменений"
+                : CopyTexts.DescribeDone(result).TrimEnd('.').ToLower(RussianText.Culture);
+            if (result.Failures.Count > 0)
+            {
+                done += ", не удалось: " + RussianText.Number(result.Failures.Count);
+            }
+
+            if (incompleteSource != null)
+            {
+                done += ", источник прочитан не полностью";
+            }
+
+            return new AutoRunOutcome(done, isProblem: result.Failures.Count > 0 || incompleteSource != null,
+                waitForServerRecovery: waitForServerRecovery || incompleteSource != null);
         }
+
+        private static AutoRunOutcome ConnectionOutcome(ICopyDestination target, Exception error, string summary, bool waitForRecovery = false) =>
+            new AutoRunOutcome(summary, isProblem: true, needsAttention: target.NeedsAttention(error),
+                waitForServerRecovery: waitForRecovery || target.IsInternalServerError(error));
 
         /// <summary>
         /// Автозапуск — в журнал (и в консоль): каждый выполненный или не выполненный по причине запуск, кроме пропуска
@@ -331,15 +366,24 @@ namespace IwoBridge.Wpf.ViewModels
                 _daysForward,
                 _foundShared.Any(f => f.Key == _outlookCalendar?.Key) ? _ownerOfFound : _savedOwner,
                 _outlookCalendar?.Key ?? _savedCalendarKey,
-                _allTime);
+                _allTime,
+                UseOutlookTarget,
+                _savedOutlookTargetKey);
         }
 
-        /// <summary>Источник и приёмник — один ящик: копия в самого себя (только по EWS; в демонстрации ящик один).</summary>
-        private string? SameMailboxError() =>
-            _sourceKind == SourceKind.Ews && _ewsSource != null && _target != null && !_target.IsDemo
+        private string? SameMailboxError()
+        {
+            if (UseOutlookTarget)
+            {
+                return _outlookCalendar != null && _outlookTarget != null
+                    && string.Equals(_outlookCalendar.Key, _outlookTarget.Key, StringComparison.OrdinalIgnoreCase)
+                    ? "источник и приёмник — один и тот же календарь Outlook" : null;
+            }
+
+            return _sourceKind == SourceKind.Ews && _ewsSource != null && _target != null && !_target.IsDemo
                 && string.Equals(_ewsSource.TargetLabel, _target.TargetLabel, StringComparison.OrdinalIgnoreCase)
-                ? "источник по EWS и приёмник — один и тот же ящик"
-                : null;
+                ? "источник по EWS и приёмник — один и тот же ящик" : null;
+        }
 
         /// <summary>Показать период на экране, не меняя запомненных дней (автокопирование сдвигает его каждый день).</summary>
         private void ShowPeriod(DateTime first, DateTime last)
@@ -418,27 +462,33 @@ namespace IwoBridge.Wpf.ViewModels
 
         // ---- Приёмник и источник ----
 
-        public bool HasTarget => _target != null;
+        public bool HasTarget => UseOutlookTarget ? _outlookTarget != null : _target != null;
 
-        public string TargetLabel => _target?.TargetLabel ?? "приёмник не настроен";
+        public string TargetLabel => UseOutlookTarget
+            ? _outlookTarget is null ? "Выберите календарь Outlook" : "Outlook: " + _outlookTarget.Label
+            : _target?.TargetLabel ?? "Приёмник не настроен";
 
-        public string TimeZoneText => _target is null ? string.Empty : RussianText.Zone(_target.TimeZone);
+        public string EwsTargetLabel => _target?.TargetLabel ?? "не настроен";
+
+        public string TimeZoneText => UseOutlookTarget ? "Windows (Outlook)"
+            : _target is null ? string.Empty : RussianText.Zone(_target.TimeZone);
 
         /// <summary>Новый приёмник (или его нет): предпросмотр прежнего сбрасывается. Во время операции не меняется.</summary>
         public void SetTarget(ITargetSession? target)
         {
             ThrowIfBusy();
             _target = target;
-            if (target != null)
+            OnPropertyChanged(nameof(HasEwsTarget));
+            OnPropertyChanged(nameof(EwsTargetLabel));
+            if (UseEwsTarget)
             {
-                Auto?.Resume(); // подключение исправили — приостановленное автокопирование продолжается
-            }
+                if (target != null)
+                {
+                    Auto.Resume();
+                }
 
-            Invalidate();
-            OnPropertyChanged(nameof(HasTarget));
-            OnPropertyChanged(nameof(TargetLabel));
-            OnPropertyChanged(nameof(TimeZoneText));
-            Refresh();
+                DestinationChanged();
+            }
         }
 
         /// <summary>Подключение «Источник по EWS» (или его нет).</summary>
@@ -710,13 +760,13 @@ namespace IwoBridge.Wpf.ViewModels
         private ISourceCalendar? SelectedSource => _sourceKind == SourceKind.Outlook ? _outlookCalendar?.Calendar : _ewsSource?.Source;
 
         // Пока Outlook отдаёт список календарей, операция не начинается: выбор календаря под ней мог бы смениться.
-        private bool CanPreview => _target != null && SelectedSource != null && !_isBusy && !_isLoadingOutlook;
+        private bool CanPreview => HasTarget && SelectedSource != null && !_isBusy && !_isLoadingOutlook;
 
         private bool CanCopy => _preview != null && _runner != null && _preview.Plan.CanApply && !_preview.Plan.IsEmpty && !_isBusy && !_isLoadingOutlook;
 
         private void SetSourceKind(SourceKind kind)
         {
-            if (_sourceKind == kind || _isBusy)
+            if (_sourceKind == kind || _isBusy || (UseOutlookTarget && kind == SourceKind.Ews))
             {
                 return;
             }
@@ -739,7 +789,7 @@ namespace IwoBridge.Wpf.ViewModels
 
         private async Task PreviewCoreAsync()
         {
-            ITargetSession target = _target!;
+            ICopyDestination target = OpenDestination()!;
             ISourceCalendar source = SelectedSource!;
             if (!TryPeriod(target.TimeZone, out DateTime startUtc, out DateTime endUtc))
             {
@@ -767,6 +817,7 @@ namespace IwoBridge.Wpf.ViewModels
                 _cancellation.Token.ThrowIfCancellationRequested();
                 _preview = preview;
                 _runner = runner;
+                _previewDestination = target;
                 Rows = rows;
                 RaisePreview();
                 _log?.Info("Предпросмотр копирования: " + runner.SourceLabel + " → " + target.TargetLabel
@@ -781,6 +832,7 @@ namespace IwoBridge.Wpf.ViewModels
 #pragma warning restore CA1031
             {
                 Error = DescribeError(ex, target);
+                Auto.ObserveManualFailure(ConnectionOutcome(target, ex, Error.Title));
                 _log?.Info("Предпросмотр копирования не построен: " + Error.Title, isProblem: true);
             }
             finally
@@ -799,7 +851,7 @@ namespace IwoBridge.Wpf.ViewModels
         {
             CopyPreview preview = _preview!;
             CopyRunner runner = _runner!;
-            ITargetSession target = _target!;
+            ICopyDestination target = _previewDestination!;
             SyncAction[] selected = _rows.Where(r => r.IsSelected).Select(r => r.Action).ToArray();
             if (selected.Length == 0)
             {
@@ -829,7 +881,9 @@ namespace IwoBridge.Wpf.ViewModels
             try
             {
                 result = await runner.RunAsync(preview, selected, NewProgress(), _cancellation!.Token).ConfigureAwait(true);
-                ShowResult(result, target);
+                string? incompleteSource = preview.Plan.DeletesSuppressedReason;
+                Auto.ObserveManualFailure(AutoOutcome(result, target, incompleteSource));
+                ShowResult(result, target, incompleteSource);
             }
 #pragma warning disable CA1031 // Непредвиденная ошибка показывается; уже записанное останется в итоге следующего предпросмотра.
             catch (Exception ex)
@@ -864,9 +918,10 @@ namespace IwoBridge.Wpf.ViewModels
                 OperationHistory.Details(ResultText, Error)));
         }
 
-        private void ShowResult(CopyResult result, ITargetSession target)
+        private void ShowResult(CopyResult result, ICopyDestination target, string? incompleteSource)
         {
-            string done = CopyTexts.DescribeDone(result);
+            string done = result.Done == 0 && incompleteSource != null
+                ? "Нет подтверждённых изменений." : CopyTexts.DescribeDone(result);
             var text = new StringBuilder(done);
             if (result.RefusedReason != null)
             {
@@ -879,10 +934,27 @@ namespace IwoBridge.Wpf.ViewModels
             if (result.Failures.Count > 0)
             {
                 text.Append("\n\nНе удалось (").Append(RussianText.Number(result.Failures.Count)).Append("):");
-                foreach (CopyFailure failure in result.Failures.Take(20))
+                CopyFailure last = result.Failures[result.Failures.Count - 1];
+                bool includeFatal = result.Failures.Count > 20 && ReferenceEquals(last.Exception, result.Fatal);
+                IEnumerable<CopyFailure> shown = result.Failures.Take(includeFatal ? 19 : 20);
+                if (includeFatal)
+                {
+                    shown = shown.Concat(new[] { last });
+                }
+
+                foreach (CopyFailure failure in shown)
                 {
                     string subject = failure.Action.Source?.Subject ?? failure.Action.Copy?.Subject ?? "(без темы)";
-                    text.Append("\n• ").Append(subject).Append(" — ").Append(target.Describe(failure.Exception).Title);
+                    UserMessage error = target.Describe(failure.Exception);
+                    text.Append("\n• ").Append(subject.Replace('\r', ' ').Replace('\n', ' ')).Append(" — ").Append(error.Title)
+                        .Append(" [").Append(failure.Action.Kind).Append(" / ").Append(failure.Action.Reason)
+                        .Append(", ").Append(failure.FailedUtc.ToString("HH:mm:ss.fff 'UTC'", System.Globalization.CultureInfo.InvariantCulture)).Append(']');
+                    if (error.Details != null)
+                    {
+                        // Одна строка журнала на событие: цепочка исключений не расходует лимит строк подробностей.
+                        string details = error.Details.Replace("\r\n", "\n").Replace('\r', '\n').Replace('\n', ' ');
+                        text.Append(' ').Append(details.Length <= 3000 ? details : details.Substring(0, 3000) + "…");
+                    }
                 }
 
                 if (result.Failures.Count > 20)
@@ -894,7 +966,10 @@ namespace IwoBridge.Wpf.ViewModels
             if (result.Fatal != null)
             {
                 ResultIsSuccess = false;
-                ResultTitle = "Копирование остановлено ошибкой подключения";
+                ResultTitle = target.IsInternalServerError(result.Fatal)
+                    ? "Копирование остановлено внутренней ошибкой Exchange"
+                    : "Копирование остановлено ошибкой подключения";
+                text.Append("\nОстальные действия не запускались. Перед повтором постройте новый предпросмотр.");
                 Error = target.Describe(result.Fatal);
             }
             else if (result.Cancelled)
@@ -905,8 +980,14 @@ namespace IwoBridge.Wpf.ViewModels
             }
             else
             {
-                ResultIsSuccess = result.Failures.Count == 0;
-                ResultTitle = result.Failures.Count == 0 ? "Готово" : "Готово, но не всё";
+                ResultIsSuccess = result.Failures.Count == 0 && incompleteSource == null;
+                ResultTitle = ResultIsSuccess ? "Готово" : "Готово, но не всё";
+            }
+
+            if (incompleteSource != null)
+            {
+                text.Append("\n\nИсточник прочитан не полностью: ").Append(incompleteSource)
+                    .Append(" Копии отсутствующих в снимке событий не удалены.");
             }
 
             text.Append(CopyTexts.DescribeRemarks(result));
@@ -914,11 +995,12 @@ namespace IwoBridge.Wpf.ViewModels
         }
 
 
-        private UserMessage DescribeError(Exception ex, ITargetSession target)
+        private UserMessage DescribeError(Exception ex, ICopyDestination target)
         {
-            return _sourceKind == SourceKind.Outlook && !(ex is OperationCanceledException) && target.Describe(ex).Title == ErrorMessages.For(Core.Errors.OperationErrorKind.Unknown).Title
-                ? new UserMessage("Не удалось прочитать календарь Outlook или приёмник", "Проверьте, что Outlook открыт и не показывает окно, затем повторите.", ex.Message)
-                : target.Describe(ex);
+            UserMessage error = target.Describe(ex);
+            return _sourceKind == SourceKind.Outlook && !(ex is OperationCanceledException) && error.Title == ErrorMessages.For(Core.Errors.OperationErrorKind.Unknown).Title
+                ? new UserMessage("Не удалось прочитать календарь Outlook или приёмник", "Проверьте, что Outlook открыт и не показывает окно, затем повторите.", error.Details ?? ex.Message)
+                : error;
         }
 
         private bool TryPeriod(TargetTimeZone zone, out DateTime startUtc, out DateTime endUtc)
@@ -1045,6 +1127,7 @@ namespace IwoBridge.Wpf.ViewModels
         {
             _preview = null;
             _runner = null;
+            _previewDestination = null;
             Rows = Array.Empty<CopyRow>();
             RaisePreview();
         }

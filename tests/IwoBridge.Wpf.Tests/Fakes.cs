@@ -62,6 +62,10 @@ namespace IwoBridge.Wpf.Tests
 
         public bool NeedsAttention(Exception exception) => Attention(exception);
 
+        public Func<Exception, bool> InternalServerError { get; set; } = _ => false;
+
+        public bool IsInternalServerError(Exception exception) => InternalServerError(exception);
+
         public bool IsDisposed { get; private set; }
 
         public void Dispose() => IsDisposed = true;

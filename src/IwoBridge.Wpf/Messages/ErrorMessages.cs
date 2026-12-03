@@ -92,6 +92,16 @@ namespace IwoBridge.Wpf.Messages
                         + "отключён в Windows. Серверам, принимающим только TLS 1.2, на Windows 7 нужно включить TLS 1.2 "
                         + "в реестре (по умолчанию там включён только TLS 1.0). Обратитесь к администратору.",
                         details);
+                case OperationErrorKind.ServerInternalError:
+                    return new UserMessage(
+                        "Внутренняя ошибка Exchange.",
+                        "Exchange не подтвердил операцию. Перед повтором перечитайте календарь; проверьте журнал Application на сервере на это время (MSExchangeIS, EXCDO).",
+                        details);
+                case OperationErrorKind.StoreResourceLimit:
+                    return new UserMessage(
+                        "Exchange исчерпал лимит открытых объектов в сеансе.",
+                        "Запросы этого подключения остановлены. Проверьте сеансы ящика и события MSExchangeIS. После устранения причины откройте подключение заново и постройте новый предпросмотр.",
+                        details);
                 case OperationErrorKind.Unknown:
                     return new UserMessage(
                         "Операция не выполнена.",

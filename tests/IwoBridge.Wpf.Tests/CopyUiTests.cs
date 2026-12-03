@@ -83,6 +83,40 @@ namespace IwoBridge.Wpf.Tests
         }
 
         [Fact]
+        public void CopyTab_Demo_OutlookDestinationCanBeSelectedWithoutEws()
+        {
+            UiThread.Run(async () =>
+            {
+                using (BindingErrors errors = BindingErrors.Attach())
+                {
+                    var dialogs = new FakeDialogs();
+                    using var vm = new MainViewModel(new DemoSession(DateTime.Today, TimeSpan.FromHours(3)), dialogs, new DemoSources());
+                    var window = new MainWindow(vm, dialogs);
+                    try
+                    {
+                        Visuals.ShowOffscreen(window, 1036, 780);
+                        await Visuals.Settle(window);
+                        Visuals.ByAutomationId<RadioButton>(window, "TargetOutlook").IsChecked = true;
+                        await Visuals.Settle(window);
+                        var calendars = Visuals.ByAutomationId<ComboBox>(window, "OutlookTargetCalendar");
+                        Assert.True(calendars.IsVisible);
+                        calendars.SelectedItem = Assert.Single(vm.Copy.OutlookTargets);
+                        await Visuals.Settle(window);
+                        Assert.True(vm.Copy.UseOutlookTarget);
+                        Assert.StartsWith("Outlook:", vm.TargetLabel, StringComparison.Ordinal);
+                        await vm.Copy.PreviewCommand.ExecuteAsync();
+                        Assert.True(vm.Copy.HasPreview, vm.Copy.Error?.Title);
+                        Assert.Equal(string.Empty, errors.Text);
+                    }
+                    finally
+                    {
+                        window.Close();
+                    }
+                }
+            });
+        }
+
+        [Fact]
         public void CopyTab_Demo_DefaultSize_NoScroll_UniqueAccessKeys_RowCheckboxWorks()
         {
             UiThread.Run(async () =>

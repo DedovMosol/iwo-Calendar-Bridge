@@ -13,13 +13,17 @@ namespace IwoBridge.Wpf.Services
     {
         /// <param name="isCurrent">Этот календарь сейчас открыт в окне Outlook — выбирается по умолчанию.</param>
         /// <param name="key">Постоянный идентификатор (EntryID папки) — по нему выбор узнаётся после перезапуска; <c>null</c> — подпись.</param>
-        public SourceChoice(string label, ISourceCalendar calendar, bool isCurrent = false, string? key = null)
+        public SourceChoice(string label, ISourceCalendar calendar, bool isCurrent = false, string? key = null,
+            Func<ISourceCalendar, ICopyDestination>? openDestination = null)
         {
             Label = label ?? throw new ArgumentNullException(nameof(label));
             Calendar = calendar ?? throw new ArgumentNullException(nameof(calendar));
             IsCurrent = isCurrent;
             Key = string.IsNullOrEmpty(key) ? label : key!;
+            OpenDestination = openDestination;
         }
+
+        internal Func<ISourceCalendar, ICopyDestination>? OpenDestination { get; }
 
         /// <summary>
         /// Чем календарь узнаётся при следующем чтении списка: подпись зависит от того, есть ли у Outlook окно (группы
@@ -62,14 +66,18 @@ namespace IwoBridge.Wpf.Services
         public async Task<IReadOnlyList<SourceChoice>> ListAsync()
         {
             IReadOnlyList<OutlookCalendarRef> calendars = await _session.ListCalendarsAsync().ConfigureAwait(true);
-            return calendars.Select(c => new SourceChoice(c.Label, _session.Open(c), c.IsCurrent, c.EntryId)).ToArray();
+            return calendars.Select(Choice).ToArray();
         }
 
         public async Task<SourceChoice> FindSharedAsync(string owner)
         {
             OutlookCalendarRef calendar = await _session.FindSharedAsync(owner).ConfigureAwait(true);
-            return new SourceChoice(calendar.Label, _session.Open(calendar), key: calendar.EntryId);
+            return Choice(calendar);
         }
+
+        private SourceChoice Choice(OutlookCalendarRef calendar) => new SourceChoice(
+            calendar.Label, _session.Open(calendar), calendar.IsCurrent, calendar.EntryId,
+            source => new OutlookCopyDestination(calendar.Label, _session.OpenTarget(calendar, source)));
 
         public void Dispose()
         {
@@ -83,17 +91,30 @@ namespace IwoBridge.Wpf.Services
     /// </summary>
     public sealed class DemoSources : IOutlookCalendars
     {
+        private static readonly AttachmentContent DemoFile = new AttachmentContent(
+            "материалы.txt", System.Text.Encoding.UTF8.GetBytes("Демонстрационные материалы к встрече."));
+
         /// <summary>Выдуманный рабочий календарь — общий для списка «Outlook» и источника «по EWS» демонстрации.</summary>
-        public static readonly InMemorySource Work = new InMemorySource("Петрова Анна Сергеевна — Общие календари (демонстрация)", Seed(DateTime.Today))
+        public static readonly InMemorySource Work = CreateWork(DateTime.Today);
+
+        private static InMemorySource CreateWork(DateTime today)
         {
-            CategoryColors = new Dictionary<string, CategoryColor>
+            SourceItem[] items = Seed(today).ToArray();
+            var work = new InMemorySource("Петрова Анна Сергеевна — Общие календари (демонстрация)", items)
             {
-                ["Красная категория"] = CategoryColor.Red,
-                ["Бюджет"] = CategoryColor.DarkGreen,
-                ["Подрядчики"] = CategoryColor.Orange,
-                ["Обучение"] = CategoryColor.Purple,
-            },
-        };
+                CategoryColors = new Dictionary<string, CategoryColor>
+                {
+                    ["Красная категория"] = CategoryColor.Red,
+                    ["Бюджет"] = CategoryColor.DarkGreen,
+                    ["Подрядчики"] = CategoryColor.Orange,
+                    ["Обучение"] = CategoryColor.Purple,
+                },
+            };
+            work.Put(items.Single(item => item.SourceId == "DEMO-FILE"), new[] { DemoFile });
+            return work;
+        }
+
+        private readonly ICopyTarget _demoOutlookTarget = new InMemoryCopyTarget();
 
         public bool IsAvailable => true;
 
@@ -102,7 +123,8 @@ namespace IwoBridge.Wpf.Services
             IReadOnlyList<SourceChoice> list = new[]
             {
                 new SourceChoice(Work.Label, Work, isCurrent: true),
-                new SourceChoice("Отпуска — demo@example.test (демонстрация)", new InMemorySource("Отпуска (демонстрация)", Array.Empty<SourceItem>())),
+                new SourceChoice("Отпуска — demo@example.test (демонстрация)", new InMemorySource("Отпуска (демонстрация)", Array.Empty<SourceItem>()),
+                    openDestination: _ => new OutlookCopyDestination("Отпуска — demo@example.test (демонстрация)", _demoOutlookTarget)),
             };
             return Task.FromResult(list);
         }
@@ -139,8 +161,8 @@ namespace IwoBridge.Wpf.Services
             yield return new SourceItem(
                 "DEMO-PRIVATE", "Врач", "Поликлиника", "Анализы", At(2, 15), At(2, 16), sensitivity: ItemSensitivity.Private);
             yield return new SourceItem(
-                "DEMO-FILE", "Защита проекта", "Зал 1", "Презентация во вложении.", At(5, 14), At(5, 15),
-                attachments: new[] { new SyncAttachment("презентация.pptx", 120000) });
+                "DEMO-FILE", "Защита проекта", "Зал 1", "Материалы во вложении.", At(5, 14), At(5, 15),
+                attachments: new[] { new SyncAttachment(DemoFile.Name, DemoFile.Content.LongLength) });
             yield return new SourceItem("DEMO-ALLDAY", "Выездной день", null, null, At(9, 3), At(10, 3), isAllDay: true, busy: FreeBusy.OutOfOffice);
         }
     }

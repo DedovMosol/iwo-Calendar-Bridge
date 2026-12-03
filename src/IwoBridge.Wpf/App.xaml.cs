@@ -55,17 +55,31 @@ namespace IwoBridge.Wpf
         private MainViewModel? _main;
         private IOperationLog? _log;
         private TextWriter? _console;
+        private readonly bool _resourcesOnly;
+
+        public App() { }
+
+        internal App(bool resourcesOnly) => _resourcesOnly = resourcesOnly;
 
         protected override void OnStartup(StartupEventArgs e)
         {
             base.OnStartup(e);
-            RegisterCrashHandlers();
+            if (!_resourcesOnly)
+            {
+                RegisterCrashHandlers();
+            }
 
             // Русские даты, числа («2 441», а не «2,441») и календарь в DatePicker независимо от языка Windows. Язык
             // задаётся и стилем окна (AppWindow): значение из стиля наследуется всеми потомками, включая фрагменты
             // текста (Run), которым значение по умолчанию отсюда не передаётся.
             FrameworkElement.LanguageProperty.OverrideMetadata(
                 typeof(FrameworkElement), new FrameworkPropertyMetadata(XmlLanguage.GetLanguage("ru-RU")));
+
+            // Диспетчер WPF вызывает OnStartup и без App.Run. Тестам разметки нужны стили и язык, не сеансы и mutex.
+            if (_resourcesOnly)
+            {
+                return;
+            }
 
             _singleInstance = new Mutex(initiallyOwned: true, SingleInstanceName, out bool first);
             if (!first)

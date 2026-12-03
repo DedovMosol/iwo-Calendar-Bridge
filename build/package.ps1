@@ -25,12 +25,11 @@ foreach ($arch in @('x86', 'x64')) {
     $target = [System.IO.Path]::Combine($artifacts, $name)
     if (Test-Path -LiteralPath $target) { Remove-Item -LiteralPath $target -Recurse -Force }
 
-    # PlatformTarget sets the bitness of the exe; libraries stay AnyCPU and run in either process.
-    # Separate output and intermediate folders per bitness: an incremental build does not notice a changed
-    # PlatformTarget and could otherwise ship an exe of the wrong bitness.
+    # PlatformTarget sets the bitness of the exe. Keep build outputs separate for each architecture.
+    # Do not emit PDB references: deleting the PDB file alone leaves the developer's path in the assembly.
     & dotnet publish $project --configuration $Configuration --no-restore --nologo `
-        "-p:PlatformTarget=$arch" "-p:IntermediateOutputPath=obj\$Configuration\$arch\" "-p:OutputPath=bin\$Configuration\$arch\" `
-        -p:ContinuousIntegrationBuild=true --output $target
+        "-p:PlatformTarget=$arch" "-p:IntermediateOutputPath=obj\$Configuration\portable-$arch\" "-p:OutputPath=bin\$Configuration\portable-$arch\" `
+        -p:ContinuousIntegrationBuild=true -p:DebugType=none -p:DebugSymbols=false --output $target
     if ($LASTEXITCODE -ne 0) { throw "publish $arch failed" }
 
     # Check the actual bitness written into the exe header.

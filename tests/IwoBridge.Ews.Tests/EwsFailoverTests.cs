@@ -1,5 +1,10 @@
 using System;
+using System.Collections.Concurrent;
+using System.Collections.Generic;
 using System.IO;
+using System.Linq;
+using System.Xml.Linq;
+using IwoBridge.Core.Sync;
 using System.Net;
 using System.Net.Sockets;
 using System.Text;
@@ -76,6 +81,147 @@ namespace IwoBridge.Ews.Tests
         }
 
         [Fact]
+        public async Task NamedPool_IdleCleanupClosesSocket_AndNextRequestReconnects()
+        {
+            using (var fake = new FakeEws(200, GetFolderResponse))
+            {
+                ExchangeService service = Service(fake.Url);
+                service.WebProxy = new WebProxy(); // Локальный тест не использует системный прокси.
+                service.ConnectionGroupName = "test-" + Guid.NewGuid().ToString("N");
+                ServicePoint point = ServicePointManager.FindServicePoint(service.Url, service.WebProxy);
+                var closed = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                var endpoint = new ActiveEndpoint(TimeSpan.FromMilliseconds(250),
+                    () => closed.TrySetResult(point.CloseConnectionGroup(service.ConnectionGroupName)));
+                var gateway = new EwsCalendarGateway(new EwsChannel(new[] { service }, null, endpoint),
+                    new FolderId(WellKnownFolderName.Calendar));
+                try
+                {
+                    Assert.Equal(7, await gateway.CountItemsAsync(CancellationToken.None));
+                    Assert.Same(closed.Task, await Task.WhenAny(closed.Task, Task.Delay(5000)));
+                    Assert.True(await closed.Task);
+                    Assert.Equal(7, await gateway.CountItemsAsync(CancellationToken.None));
+                    Assert.Equal(2, fake.Requests);
+                    Assert.Equal(2, fake.Connections);
+                }
+                finally
+                {
+                    endpoint.CloseWhenIdle(() => { });
+                }
+            }
+        }
+
+        [Fact]
+        public async Task RecurrenceLoad_BatchStoreLimitIsNotAMissingItem()
+        {
+            const string response = "<?xml version=\"1.0\" encoding=\"utf-8\"?>"
+                + "<s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\">"
+                + "<s:Header><h:ServerVersionInfo MajorVersion=\"8\" MinorVersion=\"1\" MajorBuildNumber=\"240\" MinorBuildNumber=\"6\" "
+                + "xmlns:h=\"http://schemas.microsoft.com/exchange/services/2006/types\" /></s:Header>"
+                + "<s:Body><m:GetItemResponse xmlns:m=\"http://schemas.microsoft.com/exchange/services/2006/messages\">"
+                + "<m:ResponseMessages><m:GetItemResponseMessage ResponseClass=\"Error\">"
+                + "<m:MessageText>Store limit</m:MessageText><m:ResponseCode>ErrorTooManyObjectsOpened</m:ResponseCode>"
+                + "<m:DescriptiveLinkKey>0</m:DescriptiveLinkKey></m:GetItemResponseMessage></m:ResponseMessages></m:GetItemResponse></s:Body></s:Envelope>";
+            using (var fake = new FakeEws(200, response))
+            {
+                ExchangeService service = Service(fake.Url);
+                service.KeepAlive = false;
+                var gateway = new EwsCalendarGateway(service, null);
+
+                var exception = await Assert.ThrowsAsync<Mapping.EwsItemErrorException>(
+                    () => gateway.LoadAsync(new[] { "AAMkAD==" }, CancellationToken.None));
+
+                Assert.Equal(ServiceError.ErrorTooManyObjectsOpened, exception.ErrorCode);
+                Assert.Equal(Core.Errors.OperationErrorKind.StoreResourceLimit, EwsTarget.Classify(exception));
+                Assert.Equal(1, fake.Requests);
+            }
+        }
+
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task RichCopy_SendsFileAndRtf_InOrder_OrRollsBackOnlyTheNewItem(bool rejectBody)
+        {
+            const string newId = "AAMkNew==";
+            const string oldId = "AAMkOld==";
+            string itemXml = "<m:Items><t:CalendarItem><t:ItemId Id=\"" + newId
+                + "\" ChangeKey=\"AgAAAA==\" /></t:CalendarItem></m:Items>";
+            int bodyWrites = 0;
+            using (var fake = new FakeEws(200, request =>
+            {
+                string operation = SoapOperation(request);
+                switch (operation)
+                {
+                    case "CreateItem":
+                    case "GetItem":
+                        return Ok(operation, itemXml);
+                    case "CreateAttachment":
+                        return Ok(operation, "<m:Attachments><t:FileAttachment><t:AttachmentId Id=\"AAMkFile==\" RootItemId=\""
+                            + newId + "\" RootItemChangeKey=\"AgAAAA==\" /></t:FileAttachment></m:Attachments>");
+                    case "UpdateItem" when rejectBody && ++bodyWrites == 1:
+                        return Reply(operation, "Error", "<m:MessageText>Store rejected save</m:MessageText>"
+                            + "<m:ResponseCode>ErrorInternalServerError</m:ResponseCode><m:DescriptiveLinkKey>0</m:DescriptiveLinkKey>");
+                    case "UpdateItem":
+                        // ConflictResults входит в ответ начиная со схемы Exchange 2007 SP1.
+                        return Ok(operation, itemXml + "<m:ConflictResults><t:Count>0</t:Count></m:ConflictResults>");
+                    case "DeleteItem":
+                        return Ok(operation, string.Empty);
+                    default:
+                        throw new InvalidOperationException("Unexpected synthetic SOAP operation: " + operation);
+                }
+            }))
+            {
+                byte[] bytes = { 1, 2, 3, 4, 5 };
+                byte[] rtf = MapiRtf.FromRtf(Encoding.ASCII.GetBytes(@"{\rtf1\ansi {\b synthetic title} {\i synthetic body}}"));
+                var files = new[] { new AttachmentContent("synthetic.png", bytes, "synthetic-cid") };
+                DateTime start = new DateTime(2026, 12, 10, 9, 0, 0, DateTimeKind.Utc);
+                var item = new SourceItem("synthetic-source", "synthetic subject", "synthetic room", "synthetic body",
+                    start, start.AddHours(1), rtfCompressed: rtf,
+                    recurrence: rejectBody ? new RecurrenceRule(RecurrencePattern.Daily, 1, start.Date) : null,
+                    attachments: new[] { new SyncAttachment(files[0].Name, bytes.Length) });
+                var occurrences = new Dictionary<long, IReadOnlyList<AttachmentContent>>();
+                ExchangeService service = Service(fake.Url);
+                service.KeepAlive = false;
+                var channel = new EwsChannel(new[] { service }, null);
+                var folder = new FolderId(WellKnownFolderName.Calendar);
+                var target = new EwsCopyTarget(channel, channel, folder, new EwsCalendarGateway(channel, folder), TimeZoneInfo.Utc);
+                if (rejectBody)
+                {
+                    var ex = await Assert.ThrowsAsync<ServiceResponseException>(
+                        () => target.UpdateAsync(oldId, item, files, start.Date, occurrences, CancellationToken.None));
+                    Assert.Equal(ServiceError.ErrorInternalServerError, ex.ErrorCode);
+                }
+                else
+                {
+                    Assert.Empty(await target.CreateAsync(item, files, start.Date, occurrences, CancellationToken.None));
+                }
+
+                string[] requests = fake.RequestBodies;
+                Assert.Equal(rejectBody
+                        ? new[] { "CreateItem", "GetItem", "CreateAttachment", "GetItem", "UpdateItem", "DeleteItem" }
+                        : new[] { "CreateItem", "GetItem", "CreateAttachment", "GetItem", "UpdateItem", "GetItem", "UpdateItem" },
+                    requests.Select(SoapOperation));
+                Assert.Contains("synthetic-cid", requests[2]);
+                Assert.Contains(Convert.ToBase64String(bytes), requests[2]);
+                Assert.Contains(Convert.ToBase64String(rtf), requests[4]);
+                Assert.DoesNotContain(requests, request => request.Contains(oldId));
+                Assert.Contains(rejectBody ? newId : item.ContentHash, requests.Last());
+            }
+        }
+
+        private static string SoapOperation(string request) => XDocument.Parse(request).Descendants()
+            .Single(element => element.Name.LocalName == "Body" && element.Name.NamespaceName == "http://schemas.xmlsoap.org/soap/envelope/")
+            .Elements().Single().Name.LocalName;
+
+        private static string Ok(string operation, string payload) => Reply(operation, "Success", "<m:ResponseCode>NoError</m:ResponseCode>" + payload);
+
+        private static string Reply(string operation, string result, string payload) =>
+            "<?xml version=\"1.0\" encoding=\"utf-8\"?><s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\" "
+            + "xmlns:t=\"http://schemas.microsoft.com/exchange/services/2006/types\" xmlns:m=\"http://schemas.microsoft.com/exchange/services/2006/messages\">"
+            + "<s:Header><t:ServerVersionInfo MajorVersion=\"8\" MinorVersion=\"2\" MajorBuildNumber=\"176\" MinorBuildNumber=\"2\" /></s:Header>"
+            + "<s:Body><m:" + operation + "Response><m:ResponseMessages><m:" + operation + "ResponseMessage ResponseClass=\""
+            + result + "\">" + payload + "</m:" + operation + "ResponseMessage></m:ResponseMessages></m:" + operation + "Response></s:Body></s:Envelope>";
+
+        [Fact]
         public void NoServices_Rejected()
         {
             Assert.Throws<ArgumentException>(() => new EwsCalendarGateway(Array.Empty<ExchangeService>(), null));
@@ -106,14 +252,20 @@ namespace IwoBridge.Ews.Tests
         {
             private readonly TcpListener _listener = new TcpListener(IPAddress.Loopback, 0);
             private readonly int _status;
-            private readonly byte[] _body;
+            private readonly Func<string, string> _replyTo;
+            private readonly ConcurrentQueue<string> _requestBodies = new ConcurrentQueue<string>();
             private readonly Task _loop;
             private int _requests;
+            private int _connections;
 
-            public FakeEws(int status, string body)
+            public FakeEws(int status, string body) : this(status, _ => body)
+            {
+            }
+
+            public FakeEws(int status, Func<string, string> replyTo)
             {
                 _status = status;
-                _body = Encoding.UTF8.GetBytes(body);
+                _replyTo = replyTo;
                 _listener.Start();
                 Url = new Uri("http://127.0.0.1:" + ((IPEndPoint)_listener.LocalEndpoint).Port + "/EWS/Exchange.asmx");
                 _loop = Task.Run(ServeAsync);
@@ -122,6 +274,10 @@ namespace IwoBridge.Ews.Tests
             public Uri Url { get; }
 
             public int Requests => Volatile.Read(ref _requests);
+
+            public int Connections => Volatile.Read(ref _connections);
+
+            public string[] RequestBodies => _requestBodies.ToArray();
 
             public void Dispose()
             {
@@ -150,6 +306,7 @@ namespace IwoBridge.Ews.Tests
                         return;
                     }
 
+                    Interlocked.Increment(ref _connections);
                     using (client)
                     using (NetworkStream stream = client.GetStream())
                     {
@@ -175,11 +332,10 @@ namespace IwoBridge.Ews.Tests
                     await stream.WriteAsync(proceed, 0, proceed.Length).ConfigureAwait(false);
                 }
 
-                int length = ContentLength(headers);
-                var buffer = new byte[4096];
-                for (int read = 0; read < length;)
+                var payload = new byte[ContentLength(headers)];
+                for (int read = 0; read < payload.Length;)
                 {
-                    int n = await stream.ReadAsync(buffer, 0, Math.Min(buffer.Length, length - read)).ConfigureAwait(false);
+                    int n = await stream.ReadAsync(payload, read, payload.Length - read).ConfigureAwait(false);
                     if (n == 0)
                     {
                         return false;
@@ -188,13 +344,16 @@ namespace IwoBridge.Ews.Tests
                     read += n;
                 }
 
+                string request = Encoding.UTF8.GetString(payload);
+                _requestBodies.Enqueue(request);
                 Interlocked.Increment(ref _requests);
+                byte[] body = Encoding.UTF8.GetBytes(_replyTo(request));
                 string reason = _status == 200 ? "OK" : "Unauthorized";
                 byte[] head = Encoding.ASCII.GetBytes(
                     "HTTP/1.1 " + _status + " " + reason + "\r\nContent-Type: text/xml; charset=utf-8\r\nContent-Length: "
-                    + _body.Length + "\r\n\r\n");
+                    + body.Length + "\r\n\r\n");
                 await stream.WriteAsync(head, 0, head.Length).ConfigureAwait(false);
-                await stream.WriteAsync(_body, 0, _body.Length).ConfigureAwait(false);
+                await stream.WriteAsync(body, 0, body.Length).ConfigureAwait(false);
                 return true;
             }
 

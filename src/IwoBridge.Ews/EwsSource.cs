@@ -78,8 +78,7 @@ namespace IwoBridge.Ews
         private Dictionary<string, string> _itemIdBySource = new Dictionary<string, string>(StringComparer.Ordinal);
         private Dictionary<string, Dictionary<long, string>> _occurrenceIds =
             new Dictionary<string, Dictionary<long, string>>(StringComparer.Ordinal);
-        private Dictionary<string, IReadOnlyList<AttachmentContent>> _fileCache =
-            new Dictionary<string, IReadOnlyList<AttachmentContent>>(StringComparer.Ordinal);
+        private readonly AttachmentCache _fileCache = new AttachmentCache();
         private IReadOnlyDictionary<string, CategoryColor>? _mailboxColors;
         private bool _mailboxColorsRead;
 
@@ -107,10 +106,7 @@ namespace IwoBridge.Ews
             CancellationToken cancellationToken)
         {
             var referenced = new HashSet<string>(referencedSourceIds ?? Array.Empty<string>(), StringComparer.Ordinal);
-            lock (_sync)
-            {
-                _fileCache = new Dictionary<string, IReadOnlyList<AttachmentContent>>(StringComparer.Ordinal);
-            }
+            ClearAttachmentCache();
 
             (List<Brief> all, bool listed) = await ListAsync(cancellationToken).ConfigureAwait(false);
             string[] masters = all.Where(b => b.IsMaster).Select(b => b.ItemId).ToArray();
@@ -135,13 +131,14 @@ namespace IwoBridge.Ews
             }).ToArray();
 
             var items = new List<SourceItem>(chosen.Length);
-            var warnings = new List<string>();
             var ids = new Dictionary<string, string>(StringComparer.Ordinal);
             var occIds = new Dictionary<string, Dictionary<long, string>>(StringComparer.Ordinal);
             int unreadable = 0;
+            string? firstFailure = null;
             foreach (IReadOnlyList<Brief> batch in Batching.Chunk(chosen, BindBatch))
             {
-                IReadOnlyList<Mapped?> read = await ReadFullAsync(batch, series, cancellationToken).ConfigureAwait(false);
+                (IReadOnlyList<Mapped?> read, string? failure) = await ReadFullAsync(batch, series, cancellationToken).ConfigureAwait(false);
+                firstFailure ??= failure;
                 for (int i = 0; i < batch.Count; i++)
                 {
                     if (read[i] is Mapped mapped)
@@ -157,11 +154,6 @@ namespace IwoBridge.Ews
                             }
 
                             occIds[mapped.Item.SourceId] = inner;
-                        }
-
-                        if (mapped.Warning != null)
-                        {
-                            warnings.Add(mapped.Warning);
                         }
                     }
                     else
@@ -181,8 +173,14 @@ namespace IwoBridge.Ews
 
             string? incomplete = !listed
                 ? "Календарь источника менялся во время чтения — часть событий могла не попасть в перечень."
-                : unreadable == 0 ? null : "Не прочитано событий источника: " + unreadable + ".";
-            return new SourceRead(items, incomplete, warnings, await ReadMailboxColorsAsync(cancellationToken).ConfigureAwait(false));
+                : unreadable > 0 ? "Не прочитано событий источника: " + unreadable + "."
+                : firstFailure != null ? "Exchange вернул несогласованный ответ чтения." : null;
+            if (incomplete != null && firstFailure != null)
+            {
+                incomplete += " Первое — " + firstFailure;
+            }
+
+            return new SourceRead(items, incomplete, categoryColors: await ReadMailboxColorsAsync(cancellationToken).ConfigureAwait(false));
         }
 
         public Task<IReadOnlyList<AttachmentContent>> LoadAttachmentsAsync(SourceItem item, CancellationToken cancellationToken)
@@ -236,30 +234,33 @@ namespace IwoBridge.Ews
             return LoadFilesByItemIdAsync(itemId, cancellationToken);
         }
 
-        private async Task<IReadOnlyList<AttachmentContent>> LoadFilesByItemIdAsync(string itemId, CancellationToken cancellationToken)
+        private Task<IReadOnlyList<AttachmentContent>> LoadFilesByItemIdAsync(string itemId, CancellationToken cancellationToken)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             lock (_sync)
             {
-                if (_fileCache.TryGetValue(itemId, out IReadOnlyList<AttachmentContent>? cached))
+                if (_fileCache.Take(itemId) is IReadOnlyList<AttachmentContent> cached)
                 {
-                    return cached;
+                    return Task.FromResult(cached);
                 }
             }
 
-            IReadOnlyList<AttachmentContent> list = await _channel.RunAsync<IReadOnlyList<AttachmentContent>>(
+            // Байты для записи нужны один раз, кешировать заново после сетевого чтения незачем.
+            return _channel.RunAsync<IReadOnlyList<AttachmentContent>>(
                 service =>
                 {
                     Item source = Item.Bind(service, new ItemId(itemId), new PropertySet(BasePropertySet.IdOnly, ItemSchema.Attachments));
-                    return ContentsOf(service, source.Attachments, required: true) ?? Array.Empty<AttachmentContent>();
+                    return ContentsOf(service, source.Attachments);
                 },
-                cancellationToken).ConfigureAwait(false);
+                cancellationToken);
+        }
 
+        internal void ClearAttachmentCache()
+        {
             lock (_sync)
             {
-                _fileCache[itemId] = list;
+                _fileCache.Clear();
             }
-
-            return list;
         }
 
         private async Task<(List<Brief> Items, bool Complete)> ListAsync(CancellationToken cancellationToken)
@@ -276,6 +277,11 @@ namespace IwoBridge.Ews
                     string sourceId = a.TryGetProperty(AppointmentSchema.ICalUid, out string uid) && !string.IsNullOrEmpty(uid) ? uid : a.Id.UniqueId;
                     all.Add(new Brief(a.Id.UniqueId, sourceId, type == AppointmentType.RecurringMaster, TimeMapper.ToUtc(start), TimeMapper.ToUtc(end)));
                 }
+                else
+                {
+                    // Событие с непрочитанными датами не должно выглядеть удалённым из источника.
+                    complete = false;
+                }
             }
 
             return (all, complete);
@@ -285,17 +291,29 @@ namespace IwoBridge.Ews
         /// Полные данные пачки: события одним запросом, затем все изменённые повторения пачки — тоже одним (а не запросом
         /// на повторение). Сбой запроса целиком повторяет канал; элемент, который сервер не отдал, — неполное чтение.
         /// </summary>
-        private Task<IReadOnlyList<Mapped?>> ReadFullAsync(
+        private Task<(IReadOnlyList<Mapped?> Items, string? FirstFailure)> ReadFullAsync(
             IReadOnlyList<Brief> batch, IReadOnlyDictionary<string, RecurrenceInfo> series, CancellationToken cancellationToken)
         {
-            return _channel.RunAsync<IReadOnlyList<Mapped?>>(
+            return _channel.RunAsync<(IReadOnlyList<Mapped?>, string?)>(
                 service =>
                 {
                     ServiceResponseCollection<GetItemResponse> responses = service.BindToItems(batch.Select(b => new ItemId(b.ItemId)), FullProperties);
+                    EwsErrorMapper.RequireStoreAvailable(responses);
                     var appointments = new Appointment?[batch.Count];
+                    string? firstFailure = responses.Count == batch.Count ? null : "EWS вернул неполный ответ GetItem.";
                     for (int i = 0; i < batch.Count && i < responses.Count; i++)
                     {
-                        appointments[i] = responses[i].Result == ServiceResult.Success ? responses[i].Item as Appointment : null;
+                        GetItemResponse response = responses[i];
+                        if (response.Result == ServiceResult.Success && response.Item is Appointment appointment
+                            && string.Equals(appointment.Id.UniqueId, batch[i].ItemId, StringComparison.Ordinal))
+                        {
+                            appointments[i] = appointment;
+                        }
+                        else
+                        {
+                            firstFailure ??= response.Result == ServiceResult.Success
+                                ? "GetItem не подтвердил идентификатор события." : "EWS GetItem: " + response.ErrorCode + ".";
+                        }
                     }
 
                     IReadOnlyDictionary<string, Appointment> occurrences = BindModifiedOccurrences(service, batch, appointments);
@@ -309,15 +327,15 @@ namespace IwoBridge.Ews
                                 result[i] = Map(batch[i], appointment, series, occurrences, service);
                             }
 #pragma warning disable CA1031 // Непереносимое событие делает чтение неполным, но не обрывает его.
-                            catch (Exception)
+                            catch (Exception ex) when (!(ex is OperationCanceledException) && !EwsErrorMapper.IsStoreFailure(ex))
 #pragma warning restore CA1031
                             {
-                                result[i] = null;
+                                firstFailure ??= ex.Message.Length <= 500 ? ex.Message : ex.Message.Substring(0, 500);
                             }
                         }
                     }
 
-                    return result;
+                    return (result, firstFailure);
                 },
                 cancellationToken);
         }
@@ -338,7 +356,9 @@ namespace IwoBridge.Ews
             var found = new Dictionary<string, Appointment>(StringComparer.Ordinal);
             foreach (IReadOnlyList<ItemId> chunk in Batching.Chunk(ids, BindBatch))
             {
-                foreach (GetItemResponse response in service.BindToItems(chunk, OccurrenceProperties))
+                var responses = service.BindToItems(chunk, OccurrenceProperties);
+                EwsErrorMapper.RequireStoreAvailable(responses);
+                foreach (GetItemResponse response in responses)
                 {
                     if (response.Result == ServiceResult.Success && response.Item is Appointment occurrence)
                     {
@@ -364,20 +384,19 @@ namespace IwoBridge.Ews
             a.TryGetProperty(AppointmentSchema.LegacyFreeBusyStatus, out LegacyFreeBusyStatus busy);
             a.TryGetProperty(ItemSchema.Sensitivity, out Sensitivity sensitivity);
             IReadOnlyList<string> categories = Categories(a);
-            a.TryGetProperty(ItemSchema.Attachments, out AttachmentCollection files);
-            List<SyncAttachment> attachments = FilesOf(service, files, a.Id.UniqueId, out int embedded);
-            attachments = EnsureFiles(service, a, attachments, a.Id.UniqueId);
-            string? warning = null;
-            if (embedded > 0)
-            {
-                warning = "«" + subject + "»: вложенные элементы без MIME (" + embedded + ") в копию не перенесены.";
-            }
+            List<SyncAttachment> attachments = ReadFileMetadata(service, a);
+            byte[]? rtf = a.TryGetProperty(MapiProperties.RtfCompressed, out byte[] masterRtf) ? masterRtf : null;
 
             RecurrenceRule? rule = null;
             DateTime? seriesEnd = null;
             var exceptions = new List<SourceException>();
-            if (brief.IsMaster && a.TryGetProperty(AppointmentSchema.Recurrence, out Recurrence recurrence) && recurrence != null)
+            if (brief.IsMaster)
             {
+                if (!a.TryGetProperty(AppointmentSchema.Recurrence, out Recurrence recurrence) || recurrence == null)
+                {
+                    throw new InvalidOperationException("Exchange не вернул правило серии; одиночное событие вместо неё не создаётся.");
+                }
+
                 rule = EwsRecurrenceMapper.FromEws(recurrence);
                 if (series.TryGetValue(brief.ItemId, out RecurrenceInfo? info) && info.LastStartUtc.HasValue && recurrence.HasEnd)
                 {
@@ -389,7 +408,6 @@ namespace IwoBridge.Ews
                     exceptions.AddRange(deleted.Select(d => new SourceException(TimeMapper.ToUtc(d.OriginalStart), true)));
                 }
 
-                byte[]? seriesRtf = a.TryGetProperty(MapiProperties.RtfCompressed, out byte[] masterRtf) ? masterRtf : null;
                 var occKeys = new List<(long Ticks, string Id)>();
                 if (a.TryGetProperty(AppointmentSchema.ModifiedOccurrences, out OccurrenceInfoCollection modified) && modified != null)
                 {
@@ -406,14 +424,12 @@ namespace IwoBridge.Ews
                         changed.TryGetProperty(ItemSchema.Sensitivity, out Sensitivity occurrenceSensitivity);
                         string b = changed.TryGetProperty(ItemSchema.Body, out MessageBody mb) ? mb?.Text ?? string.Empty : string.Empty;
                         byte[]? occurrenceRtf = changed.TryGetProperty(MapiProperties.RtfCompressed, out byte[] occRtf) ? occRtf : null;
-                        if (occurrenceRtf != null && seriesRtf != null && occurrenceRtf.SequenceEqual(seriesRtf))
+                        if (occurrenceRtf != null && rtf != null && occurrenceRtf.SequenceEqual(rtf))
                         {
                             occurrenceRtf = null;
                         }
 
-                        changed.TryGetProperty(ItemSchema.Attachments, out AttachmentCollection occFiles);
-                        List<SyncAttachment> occAtt = FilesOf(service, occFiles, occurrence.ItemId.UniqueId, out _);
-                        occAtt = EnsureFiles(service, changed, occAtt, occurrence.ItemId.UniqueId);
+                        List<SyncAttachment> occAtt = ReadFileMetadata(service, changed);
 
                         DateTime originalUtc = TimeMapper.ToUtc(occurrence.OriginalStart);
                         occKeys.Add((originalUtc.Ticks, occurrence.ItemId.UniqueId));
@@ -422,7 +438,7 @@ namespace IwoBridge.Ews
                             isPrivate: occurrenceSensitivity == Sensitivity.Private || occurrenceSensitivity == Sensitivity.Confidential,
                             categories: EventCategories.OfOccurrence(Categories(changed), categories),
                             rtfCompressed: occurrenceRtf,
-                            attachments: occAtt));
+                            attachments: occAtt, bodyIsHtml: mb?.BodyType == BodyType.HTML));
                     }
                 }
 
@@ -435,9 +451,9 @@ namespace IwoBridge.Ews
             {
                 var mappedItem = new SourceItem(
                     brief.SourceId, subject, location, body, brief.Start, brief.End, allDay,
-                    EwsFieldMapper.FromEws(busy), EwsFieldMapper.FromEws(sensitivity), rule, seriesEnd, list, attachments,
-                    a.TryGetProperty(MapiProperties.RtfCompressed, out byte[] rtf) ? rtf : null, categories);
-                return new Mapped(mappedItem, warning, keys);
+                    EwsFieldMapper.FromEws(busy), EwsFieldMapper.FromEws(sensitivity), rule, seriesEnd, list, attachments, rtf, categories,
+                    bodyIsHtml: messageBody?.BodyType == BodyType.HTML);
+                return new Mapped(mappedItem, keys);
             }
         }
 
@@ -450,110 +466,44 @@ namespace IwoBridge.Ews
                 ? EventCategories.Normalize(categories)
                 : Array.Empty<string>();
 
-        /// <summary>
-        /// Размер для отпечатка. На Exchange 2010+ EWS отдаёт Size; на 2007 свойство часто не загружено и бросает —
-        /// тогда 0, в хеше остаётся имя. Содержимое всё равно копируется при записи.
-        /// </summary>
-        private List<SyncAttachment> FilesOf(
-            ExchangeService service,
-            AttachmentCollection? files,
-            string? cacheKey,
-            out int embedded)
+        /// <summary>Для обычного файла достаточно метаданных, если сервер их отдал. Неполный набор не выдаётся за пустой.</summary>
+        private List<SyncAttachment> ReadFileMetadata(ExchangeService service, Appointment item)
         {
-            embedded = 0;
-            var result = new List<SyncAttachment>();
-            if (files is null)
+            item.TryGetProperty(ItemSchema.Attachments, out AttachmentCollection files);
+            if ((files == null || files.Count == 0) && item.TryGetProperty(ItemSchema.HasAttachments, out bool has) && has)
             {
-                return result;
+                // Exchange 2007 иногда не отдаёт коллекцию в пакетном GetItem, особенно для вхождения серии.
+                files = Item.Bind(service, item.Id, new PropertySet(BasePropertySet.IdOnly, ItemSchema.Attachments)).Attachments;
+                if (files.Count == 0)
+                {
+                    throw new InvalidOperationException("Exchange сообщает о вложениях, но не вернул их список.");
+                }
             }
 
-            ItemAttachment[] items = files.OfType<ItemAttachment>().ToArray();
-            FileAttachment[] list = files.OfType<FileAttachment>().ToArray();
-            bool needHash = items.Length > 0;
-            if (!needHash)
+            var metadata = new List<SyncAttachment>(files?.Count ?? 0);
+            if (files == null)
             {
-                foreach (FileAttachment file in list)
+                return metadata;
+            }
+
+            foreach (Attachment attachment in files)
+            {
+                if (attachment is FileAttachment file && !string.IsNullOrWhiteSpace(file.Name))
                 {
-                    if (LengthOf(file) == 0)
+                    long length = LengthOf(file);
+                    if (length > 0)
                     {
-                        needHash = true;
-                        break;
+                        metadata.Add(new SyncAttachment(file.Name, length));
+                        continue;
                     }
                 }
+
+                IReadOnlyList<AttachmentContent> contents = ContentsOf(service, files);
+                RememberFiles(item.Id.UniqueId, contents);
+                return Meta(contents);
             }
 
-            if (needHash)
-            {
-                try
-                {
-                    IReadOnlyList<AttachmentContent>? contents = ContentsOf(service, files, required: false);
-                    if (contents != null && contents.Count >= list.Length && (list.Length > 0 || items.Length == 0 || contents.Count > 0))
-                    {
-                        embedded = items.Length - (contents.Count - list.Length);
-                        if (embedded < 0)
-                        {
-                            embedded = 0;
-                        }
-
-                        RememberFiles(cacheKey, contents);
-                        return Meta(contents);
-                    }
-                }
-#pragma warning disable CA1031
-                catch (Exception)
-#pragma warning restore CA1031
-                {
-                }
-            }
-
-            foreach (FileAttachment file in list)
-            {
-                result.Add(new SyncAttachment(file.Name, LengthOf(file)));
-            }
-
-            embedded = items.Length;
-            return result;
-        }
-
-        /// <summary>
-        /// Exchange 2007 часто отдаёт HasAttachments=true при пустой коллекции у повторения. Без дочитывания
-        /// отпечаток не видит файлы, CopyRunner не качает, правка вложения больше не едет.
-        /// </summary>
-        private List<SyncAttachment> EnsureFiles(
-            ExchangeService service, Appointment item, List<SyncAttachment> listed, string itemId)
-        {
-            if (listed.Count > 0)
-            {
-                return listed;
-            }
-
-            if (!item.TryGetProperty(ItemSchema.HasAttachments, out bool has) || !has)
-            {
-                return listed;
-            }
-
-            return FetchFileMeta(service, itemId);
-        }
-
-        private List<SyncAttachment> FetchFileMeta(ExchangeService service, string itemId)
-        {
-            lock (_sync)
-            {
-                if (_fileCache.TryGetValue(itemId, out IReadOnlyList<AttachmentContent>? cached))
-                {
-                    return Meta(cached);
-                }
-            }
-
-            Item source = Item.Bind(service, new ItemId(itemId), new PropertySet(BasePropertySet.IdOnly, ItemSchema.Attachments));
-            IReadOnlyList<AttachmentContent>? contents = ContentsOf(service, source.Attachments, required: false);
-            if (contents is null)
-            {
-                return new List<SyncAttachment>();
-            }
-
-            RememberFiles(itemId, contents);
-            return Meta(contents);
+            return metadata;
         }
 
 
@@ -561,62 +511,58 @@ namespace IwoBridge.Ews
         /// Файлы и вложенные элементы (письма/события) как .eml через MimeContent — так EWS 2007 отдаёт то, что Outlook
         /// сохраняет SaveAsFile у olEmbeddedItem. OLE-поток, если он FileAttachment, уже в файлах.
         /// </summary>
-        private static IReadOnlyList<AttachmentContent>? ContentsOf(
-            ExchangeService service, AttachmentCollection? attachments, bool required)
+        internal static IReadOnlyList<AttachmentContent> ContentsOf(ExchangeService service, AttachmentCollection? attachments)
         {
-            if (attachments is null)
+            if (attachments == null || attachments.Count == 0)
             {
                 return Array.Empty<AttachmentContent>();
             }
 
-            var result = new List<AttachmentContent>();
-            FileAttachment[] fileList = attachments.OfType<FileAttachment>().ToArray();
-            if (fileList.Length > 0)
-            {
-                ServiceResponseCollection<GetAttachmentResponse> responses = service.GetAttachments(
-                    fileList.Cast<Attachment>().ToArray(), null, Array.Empty<PropertyDefinitionBase>());
-                foreach (GetAttachmentResponse response in responses)
-                {
-                    if (response.Result != ServiceResult.Success || !(response.Attachment is FileAttachment file) || file.Content is null)
-                    {
-                        if (required)
-                        {
-                            throw new InvalidOperationException(
-                                "Вложение события источника не прочиталось: " + (response.ErrorMessage ?? response.ErrorCode.ToString()) + ".");
-                        }
-
-                        return null;
-                    }
-
-                    result.Add(new AttachmentContent(file.Name, file.Content, file.ContentId));
-                }
-            }
-
-            ItemAttachment[] itemList = attachments.OfType<ItemAttachment>().ToArray();
-            if (itemList.Length > 0)
-            {
-                ServiceResponseCollection<GetAttachmentResponse> responses = service.GetAttachments(
-                    itemList.Cast<Attachment>().ToArray(),
-                    null,
-                    new PropertyDefinitionBase[] { ItemSchema.MimeContent });
-                foreach (GetAttachmentResponse response in responses)
-                {
-                    if (response.Result != ServiceResult.Success || !(response.Attachment is ItemAttachment item))
-                    {
-                        continue;
-                    }
-
-                    byte[]? mime = item.Item?.MimeContent?.Content;
-                    if (mime is null || mime.Length == 0)
-                    {
-                        continue;
-                    }
-
-                    result.Add(new AttachmentContent(ItemFileName(item), mime, contentId: null));
-                }
-            }
-
+            // Сохраняем порядок источника. Обычные файлы читаем пакетом, а MIME запрашиваем только для вложенных элементов.
+            Attachment[] ordered = attachments.ToArray();
+            var result = new AttachmentContent[ordered.Length];
+            ReadGroup(false, Array.Empty<PropertyDefinitionBase>());
+            ReadGroup(true, new PropertyDefinitionBase[] { ItemSchema.MimeContent });
             return result;
+
+            void ReadGroup(bool embedded, PropertyDefinitionBase[] properties)
+            {
+                int[] indexes = Enumerable.Range(0, ordered.Length)
+                    .Where(i => (ordered[i] is ItemAttachment) == embedded).ToArray();
+                if (indexes.Length == 0)
+                {
+                    return;
+                }
+
+                Attachment[] requested = indexes.Select(i => ordered[i]).ToArray();
+                string[] ids = requested.Select(file => file.Id).ToArray(); // SDK может заполнить те же объекты из ответа.
+                ServiceResponseCollection<GetAttachmentResponse> responses = service.GetAttachments(requested, null, properties);
+                EwsErrorMapper.RequireStoreAvailable(responses);
+
+                if (responses.Count != requested.Length)
+                {
+                    throw new InvalidOperationException("Exchange вернул не все вложения события.");
+                }
+
+                for (int i = 0; i < responses.Count; i++)
+                {
+                    GetAttachmentResponse response = responses[i];
+                    Attachment? received = response.Attachment;
+                    if (response.Result != ServiceResult.Success || received == null
+                        || string.IsNullOrEmpty(ids[i]) || !string.Equals(received.Id, ids[i], StringComparison.Ordinal))
+                    {
+                        throw new InvalidOperationException("Exchange не подтвердил чтение вложения: " + response.ErrorCode + ".");
+                    }
+
+                    result[indexes[i]] = received switch
+                    {
+                        FileAttachment file when !embedded && file.Content != null => new AttachmentContent(file.Name, file.Content, file.ContentId),
+                        ItemAttachment item when embedded && item.Item?.MimeContent?.Content is byte[] mime && mime.Length > 0 =>
+                            new AttachmentContent(ItemFileName(item), mime, item.ContentId),
+                        _ => throw new InvalidOperationException("Exchange не вернул содержимое вложения. Событие не прочитано целиком."),
+                    };
+                }
+            }
         }
 
         private static string ItemFileName(ItemAttachment item)
@@ -664,8 +610,9 @@ namespace IwoBridge.Ews
                             return ColorsIn(service, _mailboxCalendar, properties);
                         }
                     }
-#pragma warning disable CA1031 // Цвета — подсказка предпросмотра, копирование от них не зависит.
-                    catch (Exception)
+#pragma warning disable CA1031 // Нет цветов — только подсказка, но явный лимит Store должен остановить запись.
+                    catch (Exception ex) when (!(ex is OperationCanceledException)
+                        && EwsErrorMapper.MapException(ex) != IwoBridge.Core.Errors.OperationErrorKind.StoreResourceLimit)
 #pragma warning restore CA1031
                     {
                     }
@@ -693,7 +640,8 @@ namespace IwoBridge.Ews
                 found = service.FindItems(folder, view);
             }
 #pragma warning disable CA1031
-            catch (Exception)
+            catch (Exception ex) when (!(ex is OperationCanceledException)
+                && EwsErrorMapper.MapException(ex) != IwoBridge.Core.Errors.OperationErrorKind.StoreResourceLimit)
 #pragma warning restore CA1031
             {
                 return null;
@@ -740,7 +688,7 @@ namespace IwoBridge.Ews
 
             lock (_sync)
             {
-                _fileCache[cacheKey!] = contents;
+                _fileCache.Remember(cacheKey!, contents);
             }
         }
 
@@ -760,16 +708,13 @@ namespace IwoBridge.Ews
 
         private sealed class Mapped
         {
-            public Mapped(SourceItem item, string? warning, IReadOnlyList<(long Ticks, string Id)>? occurrenceIds = null)
+            public Mapped(SourceItem item, IReadOnlyList<(long Ticks, string Id)> occurrenceIds)
             {
                 Item = item;
-                Warning = warning;
-                OccurrenceIds = occurrenceIds ?? Array.Empty<(long, string)>();
+                OccurrenceIds = occurrenceIds;
             }
 
             public SourceItem Item { get; }
-
-            public string? Warning { get; }
 
             public IReadOnlyList<(long Ticks, string Id)> OccurrenceIds { get; }
         }

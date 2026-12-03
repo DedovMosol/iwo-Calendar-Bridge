@@ -8,8 +8,8 @@ namespace IwoBridge.Core.Errors
     /// Повтор временных ошибок сервера — единое место политики. Повторяются только ошибки
     /// категории <see cref="ErrorCategory.Transient"/> (таймаут, обрыв, «сервер занят»); аутентификация не
     /// повторяется никогда, постоянные ошибки и конфликт версии — тоже (их повтор без перечитывания
-    /// бессмыслен). Задержка растёт вдвое (1, 2, 4 с …, не больше <see cref="MaxDelay"/>) либо берётся из подсказки
-    /// сервера (BackOffMilliseconds у Exchange 2010+), если она есть.
+    /// бессмыслен). Собственная задержка растёт вдвое (1, 2, 4 с …, не больше <see cref="MaxDelay"/>).
+    /// Если сервер просит ждать дольше (BackOffMilliseconds), это нижняя граница для следующей попытки.
     ///
     /// Повторять безопасно: чтения ничего не меняют, а удаление идемпотентно — уже удалённое при повторе
     /// возвращается как «уже отсутствует». Отмена прерывает и ожидание между попытками.
@@ -18,7 +18,7 @@ namespace IwoBridge.Core.Errors
     /// </summary>
     public sealed class RetryPolicy
     {
-        /// <summary>Потолок задержки между попытками.</summary>
+        /// <summary>Потолок собственной задержки; пауза, запрошенная Exchange, может быть дольше.</summary>
         public static readonly TimeSpan MaxDelay = TimeSpan.FromSeconds(60);
 
         private static readonly TimeSpan FirstDelay = TimeSpan.FromSeconds(1);
@@ -70,7 +70,7 @@ namespace IwoBridge.Core.Errors
                 }
                 catch (Exception ex) when (attempt < _maxRetries && !(ex is OperationCanceledException) && IsTransient(ex))
                 {
-                    TimeSpan wait = Clamp(_serverBackOff(ex) ?? nextDelay);
+                    TimeSpan wait = _serverBackOff(ex) is TimeSpan serverDelay && serverDelay > nextDelay ? serverDelay : nextDelay;
                     await _delay(wait, cancellationToken).ConfigureAwait(false);
                     nextDelay = Clamp(TimeSpan.FromTicks(nextDelay.Ticks * 2));
                 }

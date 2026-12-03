@@ -115,6 +115,30 @@ namespace IwoBridge.Ews.Tests
         }
 
         [Fact]
+        public async Task NoProgressWithMoreAvailable_StaysIncompleteEvenWhenCountMatches()
+        {
+            (IReadOnlyList<string> items, bool complete) = await EwsPaging.ReadAllAsync(
+                offset => Task.FromResult(offset == 0
+                    ? new EwsPaging.Page<string>(new[] { "a", "b" }, 2, 2, moreAvailable: true)
+                    : new EwsPaging.Page<string>(new[] { "b" }, 2, 2, moreAvailable: true)),
+                id => id, CancellationToken.None);
+
+            Assert.False(complete);
+            Assert.Equal(new[] { "a", "b" }, items);
+        }
+
+        [Fact]
+        public async Task DuplicateIdentityOnLastPage_StaysIncomplete()
+        {
+            (IReadOnlyList<string> items, bool complete) = await EwsPaging.ReadAllAsync(
+                _ => Task.FromResult(new EwsPaging.Page<string>(new[] { "a", "a" }, 2, null, moreAvailable: false)),
+                id => id, CancellationToken.None);
+
+            Assert.False(complete);
+            Assert.Equal("a", Assert.Single(items));
+        }
+
+        [Fact]
         public async Task EmptyFolder_Complete()
         {
             (IReadOnlyList<string> items, bool complete) = await new Folder(0, pageSize: 3).ReadAsync();

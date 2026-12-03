@@ -31,9 +31,13 @@ namespace IwoBridge.App.Configuration
             int daysForward = 92,
             string? outlookOwner = null,
             string? outlookCalendarKey = null,
-            bool allTime = false)
+            bool allTime = false,
+            bool toOutlook = false,
+            string? outlookTargetKey = null)
         {
             AllTime = allTime;
+            ToOutlook = toOutlook;
+            OutlookTargetKey = string.IsNullOrWhiteSpace(outlookTargetKey) ? null : outlookTargetKey;
             OutlookCalendarKey = string.IsNullOrWhiteSpace(outlookCalendarKey) ? null : outlookCalendarKey;
             FromOutlook = fromOutlook;
             OutlookOwner = string.IsNullOrWhiteSpace(outlookOwner) ? null : outlookOwner!.Trim();
@@ -49,6 +53,12 @@ namespace IwoBridge.App.Configuration
 
         /// <summary>Источник — Outlook этого компьютера (иначе — подключение «Источник по EWS»).</summary>
         public bool FromOutlook { get; }
+
+        /// <summary>Записывать в другой календарь открытого Outlook вместо приёмника EWS.</summary>
+        public bool ToOutlook { get; }
+
+        /// <summary>Только точный идентификатор папки: приёмник нельзя подбирать по названию.</summary>
+        public string? OutlookTargetKey { get; }
 
         /// <summary>Название календаря Outlook (как в списке) или имя владельца общего календаря.</summary>
         public string? OutlookCalendar { get; }
@@ -154,7 +164,9 @@ namespace IwoBridge.App.Configuration
                         d.DaysForward ?? 92,
                         d.OutlookOwner,
                         d.OutlookCalendarKey,
-                        d.AllTime);
+                        d.AllTime,
+                        d.Target == "outlook",
+                        d.OutlookTargetKey);
                 }
             }
             catch (Exception ex) when (ex is SerializationException || ex is XmlException || ex is ArgumentException || ex is NotSupportedException)
@@ -184,6 +196,8 @@ namespace IwoBridge.App.Configuration
                 OutlookOwner = settings.OutlookOwner,
                 OutlookCalendarKey = settings.OutlookCalendarKey,
                 AllTime = settings.AllTime,
+                Target = settings.ToOutlook ? "outlook" : "ews",
+                OutlookTargetKey = settings.OutlookTargetKey,
             };
 
             string fullPath = Path.GetFullPath(path);
@@ -244,6 +258,12 @@ namespace IwoBridge.App.Configuration
 
             [DataMember(Name = "allTime", Order = 10)]
             public bool AllTime { get; set; }
+
+            [DataMember(Name = "target", Order = 11)]
+            public string? Target { get; set; }
+
+            [DataMember(Name = "outlookTargetId", Order = 12, EmitDefaultValue = false)]
+            public string? OutlookTargetKey { get; set; }
         }
     }
 }

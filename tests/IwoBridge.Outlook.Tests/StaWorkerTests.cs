@@ -52,6 +52,29 @@ namespace IwoBridge.Outlook.Tests
         }
 
         [Fact]
+        public async Task TimedOutWrite_RemainsMarkedUntilComReturns()
+        {
+            using (var release = new ManualResetEventSlim())
+            using (var entered = new ManualResetEventSlim())
+            using (var worker = new StaWorker())
+            {
+                Task<int> write = worker.RunAsync(() => { entered.Set(); release.Wait(); return 0; }, Short, CancellationToken.None, writing: true);
+                try
+                {
+                    Assert.True(entered.Wait(TimeSpan.FromSeconds(2)));
+                    await Assert.ThrowsAsync<TimeoutException>(() => write);
+                    Assert.True(worker.IsWriting);
+                }
+                finally
+                {
+                    release.Set();
+                }
+
+                Assert.True(SpinWait.SpinUntil(() => !worker.IsWriting, TimeSpan.FromSeconds(2)));
+            }
+        }
+
+        [Fact]
         public async Task QueuedBehindStalled_TimesOutToo_NeverRuns()
         {
             using (var release = new ManualResetEventSlim())
@@ -67,6 +90,16 @@ namespace IwoBridge.Outlook.Tests
                 await Task.Delay(100);
                 Assert.False(ran);
             }
+        }
+
+        [Fact]
+        public async Task DisposedSession_RejectsLaterCallsWithoutReopeningOutlook()
+        {
+            var session = new OutlookSession();
+            session.Dispose();
+            session.Dispose();
+
+            await Assert.ThrowsAsync<ObjectDisposedException>(() => session.ListCalendarsAsync());
         }
 
         [Fact]

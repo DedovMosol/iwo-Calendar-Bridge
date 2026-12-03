@@ -521,6 +521,8 @@ namespace IwoBridge.Wpf.Tests
 
             public bool NeedsAttention(Exception exception) => false;
 
+            public bool IsInternalServerError(Exception exception) => false;
+
             public IwoBridge.Wpf.Messages.UserMessage Describe(Exception exception) => _inner.Describe(exception);
 
             public void Dispose()

@@ -33,6 +33,8 @@ namespace IwoBridge.Core.Tests
         [InlineData(OperationErrorKind.CertificatePinMismatch)]
         [InlineData(OperationErrorKind.TlsNegotiationFailed)]
         [InlineData(OperationErrorKind.Unknown)]
+        [InlineData(OperationErrorKind.ServerInternalError)]
+        [InlineData(OperationErrorKind.StoreResourceLimit)]
         public void Permanent(OperationErrorKind kind)
         {
             Assert.Equal(ErrorCategory.Permanent, ErrorClassifier.Classify(kind));
@@ -46,6 +48,16 @@ namespace IwoBridge.Core.Tests
             {
                 Assert.True(Enum.IsDefined(typeof(ErrorCategory), ErrorClassifier.Classify(kind)));
             }
+        }
+
+        [Theory]
+        [InlineData(OperationErrorKind.ServerInternalError, false)]
+        [InlineData(OperationErrorKind.StoreResourceLimit, true)]
+        public void StoreErrors_DoNotFailOver_StopBatch_WithImmediateStopOnlyForExplicitLimit(OperationErrorKind kind, bool needsAttention)
+        {
+            Assert.False(ErrorClassifier.IsUnreachable(kind));
+            Assert.True(ErrorClassifier.StopsBatch(kind));
+            Assert.Equal(needsAttention, ErrorClassifier.NeedsAttention(kind));
         }
 
         // ---- RetryPolicy ----
@@ -100,14 +112,15 @@ namespace IwoBridge.Core.Tests
         }
 
         [Fact]
-        public async Task Retry_ServerBackOffHint_Used_AndCapped()
+        public async Task Retry_ServerBackOffHint_RespectedAboveClientLimit()
         {
             var waits = new List<TimeSpan>();
+            TimeSpan hint = TimeSpan.FromMinutes(10);
 
             await Policy(waits).ExecuteAsync(
-                FailThen(2, () => new KindException(OperationErrorKind.ServerBusy, TimeSpan.FromMinutes(10))), CancellationToken.None);
+                FailThen(2, () => new KindException(OperationErrorKind.ServerBusy, hint)), CancellationToken.None);
 
-            Assert.Equal(new[] { RetryPolicy.MaxDelay, RetryPolicy.MaxDelay }, waits);
+            Assert.Equal(new[] { hint, hint }, waits);
         }
 
         [Fact]

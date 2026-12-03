@@ -88,7 +88,6 @@ namespace IwoBridge.Wpf.ViewModels
         private readonly IDialogService _dialogs;
         private readonly IConnectionDialog? _connectionDialog;
         private readonly Func<TimeSpan> _localOffset;
-        private string _targetLabel = NoTarget;
         private ITargetSession? _session;
         private ITargetSession? _sourceSession;
         private MainOperation _operation = MainOperation.Copy;
@@ -229,11 +228,7 @@ namespace IwoBridge.Wpf.ViewModels
         public bool IsBusy => Cleanup.IsBusy || Copy.IsBusy;
 
         /// <summary>Куда копировать — постоянно видно в шапке окна.</summary>
-        public string TargetLabel
-        {
-            get => _targetLabel;
-            private set => SetProperty(ref _targetLabel, value);
-        }
+        public string TargetLabel => Copy.TargetLabel;
 
         /// <summary>Выбранная операция (вкладка). Во время работы не меняется.</summary>
         public MainOperation Operation
@@ -295,6 +290,17 @@ namespace IwoBridge.Wpf.ViewModels
         /// </summary>
         public bool StartHidden()
         {
+            if (Copy.UseOutlookTarget)
+            {
+                if (!Copy.CanStartHiddenWithOutlook)
+                {
+                    return false;
+                }
+
+                Start();
+                return true;
+            }
+
             if (_settings is null || LoadSaved(_settings, out ConnectionProfile? profile, out CredentialSecret? credentials) != null
                 || profile is null || credentials is null)
             {
@@ -343,12 +349,12 @@ namespace IwoBridge.Wpf.ViewModels
             {
                 ApplyTarget(_connector!.Open(profile, credentials));
             }
-            else
+            else if (Copy.UseEwsTarget && (profile != null || loadError != null || !Copy.OutlookAvailable))
             {
                 Edit(_settings, profile, credentials, loadError, TargetTitle, ApplyTarget);
             }
 
-            if (_sourceSettings != null && SourceNeedsPassword(sourceError, sourceProfile, sourceCredentials))
+            if (Copy.UseEwsTarget && _sourceSettings != null && SourceNeedsPassword(sourceError, sourceProfile, sourceCredentials))
             {
                 Edit(_sourceSettings, sourceProfile, sourceCredentials, sourceError, SourceTitle, ApplySource);
             }
@@ -617,7 +623,6 @@ namespace IwoBridge.Wpf.ViewModels
             ITargetSession? previous = _session;
             bool followed = previous != null && ReferenceEquals(_cleanupChoice?.Session, previous);
             _session = session;
-            TargetLabel = session.TargetLabel;
             if (session.IsDemo)
             {
                 Copy.SetEwsSource(session);
@@ -756,6 +761,13 @@ namespace IwoBridge.Wpf.ViewModels
 
             Cleanup.PropertyChanged += OnChanged;
             Copy.PropertyChanged += OnChanged;
+            Copy.PropertyChanged += (_, e) =>
+            {
+                if (e.PropertyName == nameof(CopyViewModel.TargetLabel))
+                {
+                    OnPropertyChanged(nameof(TargetLabel));
+                }
+            };
         }
     }
 }

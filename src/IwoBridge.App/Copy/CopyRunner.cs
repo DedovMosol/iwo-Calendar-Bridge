@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
+using IwoBridge.Core.Errors;
 using IwoBridge.Core.Sync;
 using IwoBridge.Core.Time;
 
@@ -92,10 +93,13 @@ namespace IwoBridge.App.Copy
         internal CopyFailure(SyncAction action, Exception exception)
         {
             Action = action;
+            FailedUtc = DateTime.UtcNow;
             Exception = exception;
         }
 
         public SyncAction Action { get; }
+
+        public DateTime FailedUtc { get; }
 
         public Exception Exception { get; }
     }
@@ -211,7 +215,8 @@ namespace IwoBridge.App.Copy
             }
 
             progress?.Report(new CopyProgress(CopyStage.ReadingTarget));
-            IReadOnlyList<BridgeCopy> copies = await _target.ReadCopiesAsync(cancellationToken).ConfigureAwait(false);
+            IReadOnlyList<BridgeCopy> copies = await OperationStep.RunAsync("приёмник: чтение копий",
+                () => _target.ReadCopiesAsync(cancellationToken)).ConfigureAwait(false);
             string[] referenced = copies
                 .Where(c => TimeWindow.Overlaps(c.SpanStartUtc, c.SpanEndUtc, start, end))
                 .Select(c => c.SourceId)
@@ -220,28 +225,34 @@ namespace IwoBridge.App.Copy
 
             progress?.Report(new CopyProgress(CopyStage.ReadingSource));
             IProgress<int>? counter = progress is null ? null : new MappedProgress<int>(n => progress.Report(new CopyProgress(CopyStage.ReadingSource, n)));
-            SourceRead read = await _source.ReadAsync(start, end, referenced, counter, cancellationToken).ConfigureAwait(false);
+            SourceRead read = await OperationStep.RunAsync("источник: чтение календаря",
+                () => _source.ReadAsync(start, end, referenced, counter, cancellationToken)).ConfigureAwait(false);
 
             // Повторяющийся идентификатор планировщик сам перечислит в конфликтах; в словарь идёт первое событие.
             SourceItem[] prepared = read.Items.Select(i => CopyRules.Prepare(i, _privateEvents)).Where(i => i != null).ToArray()!;
+            var snapshot = new SourceSnapshot(prepared.Select(i => i.ToEvent()), read.IsComplete, read.IncompleteReason);
+            SyncPlan plan = SyncPlanner.Plan(start, end, snapshot, copies, new SyncOptions(allowMassDelete: allowMassDelete));
+
+            // Не держим описания и RTF неизменившихся событий в предпросмотре. Для подсказки цветов достаточно имён.
+            IReadOnlyList<EventCategory> categories = EventCategories.Used(prepared, read.CategoryColors);
+            IReadOnlyList<string> warnings = read.Warnings;
+            var writableIds = new HashSet<string>(plan.Actions.Where(a => a.Kind != SyncActionKind.Delete).Select(a => a.SourceId), StringComparer.Ordinal);
             var items = new Dictionary<string, SourceItem>(StringComparer.Ordinal);
             foreach (SourceItem item in prepared)
             {
-                if (!items.ContainsKey(item.SourceId))
+                if (writableIds.Remove(item.SourceId))
                 {
                     items.Add(item.SourceId, item);
                 }
             }
 
-            var snapshot = new SourceSnapshot(prepared.Select(i => i.ToEvent()), read.IsComplete, read.IncompleteReason);
-            SyncPlan plan = SyncPlanner.Plan(start, end, snapshot, copies, new SyncOptions(allowMassDelete: allowMassDelete));
-
             // Собственные события приёмника читаются, только если есть что создавать: дубль возможен лишь у новой копии.
             SourceItem[] creates = plan.Actions.Where(a => a.Kind == SyncActionKind.Create).Select(a => items[a.SourceId]).ToArray();
             ISet<string> matchingOwn = creates.Length == 0
                 ? new HashSet<string>(StringComparer.Ordinal)
-                : OwnEventMatcher.Duplicates(creates, await _target.ReadOwnEventsAsync(start, end, cancellationToken).ConfigureAwait(false));
-            return new CopyPreview(start, end, plan, items, read.Warnings, matchingOwn, EventCategories.Used(items.Values, read.CategoryColors));
+                : OwnEventMatcher.Duplicates(creates, await OperationStep.RunAsync("приёмник: чтение собственных событий",
+                    () => _target.ReadOwnEventsAsync(start, end, cancellationToken)).ConfigureAwait(false));
+            return new CopyPreview(start, end, plan, items, warnings, matchingOwn, categories);
         }
 
         /// <summary>
@@ -312,16 +323,20 @@ namespace IwoBridge.App.Copy
                             Remark(preview, action, remarks, await UpdateAsync(preview, action).ConfigureAwait(false));
                             updated++;
                             break;
+                        case SyncActionKind.Recreate when _target is IRecreatingCopyTarget:
+                            Remark(preview, action, remarks, await UpdateAsync(preview, action, recreate: true).ConfigureAwait(false));
+                            updated++;
+                            break;
                         case SyncActionKind.Recreate:
-                            // Сначала новая копия, потом удаление прежней: сбой создания (вложения не прочитались, сервер
-                            // отказал) оставляет прежнюю копию, а не теряет событие. Сбой удаления оставляет две копии —
-                            // лишнюю следующий запуск уберёт как дубль; новая копия уже записана и считается перезаписью.
+                            // Сначала новая копия, потом удаление прежней. Сбой создания оставляет прежнюю копию.
                             Remark(preview, action, remarks, await CreateAsync(preview, action).ConfigureAwait(false));
                             updated++;
-                            await _target.DeleteAsync(action.Copy!.ItemId, CancellationToken.None).ConfigureAwait(false);
+                            await OperationStep.RunAsync("приёмник: удаление прежней копии после пересоздания",
+                                () => _target.DeleteAsync(action.Copy!.ItemId, CancellationToken.None)).ConfigureAwait(false);
                             break;
                         case SyncActionKind.Delete:
-                            await _target.DeleteAsync(action.Copy!.ItemId, CancellationToken.None).ConfigureAwait(false);
+                            await OperationStep.RunAsync("приёмник: удаление копии",
+                                () => _target.DeleteAsync(action.Copy!.ItemId, CancellationToken.None)).ConfigureAwait(false);
                             deleted++;
                             break;
                         default:
@@ -332,17 +347,16 @@ namespace IwoBridge.App.Copy
                 catch (Exception ex)
 #pragma warning restore CA1031
                 {
-                    // Ошибка входа, прав, сертификата — останавливает сразу: повторы приблизили бы блокировку учётной
-                    // записи. Сбой связи (тайм-аут, обрыв, сервер занят) мог быть вызван самим событием — например,
-                    // крупным вложением; он останавливает работу, только если следующее событие тоже не прошло.
-                    // Иначе одно такое событие, стоящее первым, навсегда остановило бы автокопирование всех остальных.
-                    if (_isFatal(ex) && (_stopsAtOnce(ex) || connectionSuspect))
+                    // Явный отказ подключения или лимит сеанса — остановка сразу. Общая ошибка Exchange или связи
+                    // может относиться к одному событию: останавливаемся только после второго подряд такого сбоя.
+                    failures.Add(new CopyFailure(action, ex));
+                    bool suspect = _isFatal(ex);
+                    if (suspect && (_stopsAtOnce(ex) || connectionSuspect))
                     {
                         return new CopyResult(created, updated, deleted, failures, false, null, ex, remarks);
                     }
 
-                    connectionSuspect = _isFatal(ex);
-                    failures.Add(new CopyFailure(action, ex));
+                    connectionSuspect = suspect;
                     continue;
                 }
 
@@ -376,23 +390,29 @@ namespace IwoBridge.App.Copy
             IReadOnlyList<AttachmentContent> attachments = await LoadAttachmentsAsync(item).ConfigureAwait(false);
             IReadOnlyDictionary<long, IReadOnlyList<AttachmentContent>> occurrenceFiles =
                 await LoadOccurrenceAttachmentsAsync(item).ConfigureAwait(false);
-            return await _target.CreateAsync(item, attachments, preview.WindowStartUtc, occurrenceFiles, CancellationToken.None).ConfigureAwait(false);
+            return await OperationStep.RunAsync("приёмник: создание копии",
+                () => _target.CreateAsync(item, attachments, preview.WindowStartUtc, occurrenceFiles, CancellationToken.None)).ConfigureAwait(false);
         }
 
-        private async Task<IReadOnlyList<string>> UpdateAsync(CopyPreview preview, SyncAction action)
+        private async Task<IReadOnlyList<string>> UpdateAsync(CopyPreview preview, SyncAction action, bool recreate = false)
         {
             SourceItem item = preview.SourceItems[action.SourceId];
             IReadOnlyList<AttachmentContent> attachments = await LoadAttachmentsAsync(item).ConfigureAwait(false);
             IReadOnlyDictionary<long, IReadOnlyList<AttachmentContent>> occurrenceFiles =
                 await LoadOccurrenceAttachmentsAsync(item).ConfigureAwait(false);
-            return await _target.UpdateAsync(action.Copy!.ItemId, item, attachments, preview.WindowStartUtc, occurrenceFiles, CancellationToken.None).ConfigureAwait(false);
+            string id = action.Copy!.ItemId;
+            return await OperationStep.RunAsync("приёмник: обновление копии", () => recreate && _target is IRecreatingCopyTarget target
+                ? target.RecreateAsync(id, item, attachments, preview.WindowStartUtc, occurrenceFiles, CancellationToken.None)
+                : _target.UpdateAsync(id, item, attachments, preview.WindowStartUtc, occurrenceFiles, CancellationToken.None)).ConfigureAwait(false);
         }
 
         private Task<IReadOnlyList<AttachmentContent>> LoadAttachmentsAsync(SourceItem item)
         {
             return item.Attachments.Count == 0
                 ? Task.FromResult<IReadOnlyList<AttachmentContent>>(Array.Empty<AttachmentContent>())
-                : _source.LoadAttachmentsAsync(item, CancellationToken.None);
+                : OperationStep.RunAsync("источник: сверка вложений события с предпросмотром", async () =>
+                    AttachmentSnapshot.RequireMatch(item.Attachments,
+                        await _source.LoadAttachmentsAsync(item, CancellationToken.None).ConfigureAwait(false)));
         }
 
         private async Task<IReadOnlyDictionary<long, IReadOnlyList<AttachmentContent>>> LoadOccurrenceAttachmentsAsync(SourceItem item)
@@ -406,9 +426,9 @@ namespace IwoBridge.App.Copy
                 }
 
                 map ??= new Dictionary<long, IReadOnlyList<AttachmentContent>>();
-                map[exception.OriginalStartUtc.Ticks] = await _source
-                    .LoadOccurrenceAttachmentsAsync(item, exception, CancellationToken.None)
-                    .ConfigureAwait(false);
+                map[exception.OriginalStartUtc.Ticks] = await OperationStep.RunAsync("источник: сверка вложений повторения с предпросмотром", async () =>
+                    AttachmentSnapshot.RequireMatch(exception.Attachments,
+                        await _source.LoadOccurrenceAttachmentsAsync(item, exception, CancellationToken.None).ConfigureAwait(false))).ConfigureAwait(false);
             }
 
             return map ?? NoOccurrenceFiles;

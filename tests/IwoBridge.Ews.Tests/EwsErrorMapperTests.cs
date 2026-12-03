@@ -27,6 +27,9 @@ namespace IwoBridge.Ews.Tests
         [InlineData(ServiceError.ErrorQuotaExceeded, OperationErrorKind.QuotaExceeded)]
         [InlineData(ServiceError.ErrorIrresolvableConflict, OperationErrorKind.VersionConflict)]
         [InlineData(ServiceError.ErrorSchemaValidation, OperationErrorKind.SchemaError)]
+        [InlineData(ServiceError.ErrorInternalServerError, OperationErrorKind.ServerInternalError)]
+        [InlineData(ServiceError.ErrorTooManyObjectsOpened, OperationErrorKind.StoreResourceLimit)]
+        [InlineData(ServiceError.ErrorExceededConnectionCount, OperationErrorKind.ServerBusy)]
         [InlineData(ServiceError.NoError, OperationErrorKind.Unknown)]
         public void Map_MapsKnownCodes(ServiceError error, OperationErrorKind expected)
         {
@@ -73,6 +76,22 @@ namespace IwoBridge.Ews.Tests
 
             Assert.Equal(expected, EwsErrorMapper.MapException(exception));
             Assert.Contains(error.ToString(), exception.Message);
+        }
+
+        [Theory]
+        [InlineData(ServiceError.ErrorTooManyObjectsOpened, true)]
+        [InlineData(ServiceError.ErrorExceededConnectionCount, true)]
+        [InlineData(ServiceError.ErrorAccessDenied, false)]
+        [InlineData(ServiceError.ErrorItemNotFound, false)]
+        public void ReadBatch_RowErrorDistinguishesStoreAndItem(ServiceError error, bool stopsWholeRead) =>
+            Assert.Equal(stopsWholeRead, EwsErrorMapper.IsGlobalReadError(EwsErrorMapper.Map(error)));
+
+        [Fact]
+        public void ServerBackOff_WrappedItemError_KeepsHint()
+        {
+            TimeSpan hint = TimeSpan.FromSeconds(90);
+            var error = new ServiceRequestException("synthetic", new EwsItemErrorException(ServiceError.ErrorServerBusy, "synthetic", hint));
+            Assert.Equal(hint, EwsErrorMapper.ServerBackOff(error));
         }
 
         [Fact]

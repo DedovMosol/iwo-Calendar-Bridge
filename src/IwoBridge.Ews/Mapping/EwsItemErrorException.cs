@@ -10,12 +10,15 @@ namespace IwoBridge.Ews.Mapping
     /// </summary>
     public sealed class EwsItemErrorException : Exception
     {
-        public EwsItemErrorException(ServiceError errorCode, string? serverMessage)
+        public EwsItemErrorException(ServiceError errorCode, string? serverMessage, TimeSpan? backOff = null)
             : base("Сервер не выполнил операцию с элементом: " + errorCode + (string.IsNullOrEmpty(serverMessage) ? "." : ". " + serverMessage))
         {
             ErrorCode = errorCode;
+            BackOff = backOff;
         }
 
         public ServiceError ErrorCode { get; }
+
+        internal TimeSpan? BackOff { get; }
     }
 }

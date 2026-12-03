@@ -117,7 +117,7 @@ namespace IwoBridge.Ews
                 throw new ArgumentOutOfRangeException(nameof(pageSize));
             }
 
-            var view = new ItemView(pageSize, offset, OffsetBasePoint.Beginning)
+            var view = new ItemView(Math.Min(pageSize, EwsPaging.PageSize), offset, OffsetBasePoint.Beginning)
             {
                 Traversal = ItemTraversal.Shallow,
                 PropertySet = new PropertySet(
@@ -170,17 +170,12 @@ namespace IwoBridge.Ews
 
             // SendToNone — никаких отмен и отказов участникам: копии убираются молча. AffectedTaskOccurrences по
             // документации DeleteItem обязателен, если среди элементов окажется задача; для событий он игнорируется.
-            ServiceResponseCollection<ServiceResponse> responses = await RunExclusiveAsync(
-                service => service.DeleteItems(ids, deleteMode, SendCancellationsMode.SendToNone, AffectedTaskOccurrence.AllOccurrences),
-                cancellationToken).ConfigureAwait(false);
-
-            var results = new List<DeleteResult>(responses.Count);
-            foreach (ServiceResponse response in responses)
+            return await _channel.RunAsync(service =>
             {
-                results.Add(EwsDeleteResultMapper.Map(response.Result, response.ErrorCode));
-            }
-
-            return results;
+                ServiceResponseCollection<ServiceResponse> responses = service.DeleteItems(
+                    ids, deleteMode, SendCancellationsMode.SendToNone, AffectedTaskOccurrence.AllOccurrences);
+                return responses.Select(EwsDeleteResultMapper.Map).ToArray();
+            }, cancellationToken, reportsStoreLimit: rows => rows.Any(row => row.StopReason != null)).ConfigureAwait(false);
         }
 
         public async Task<IReadOnlyDictionary<string, RecurrenceInfo>> LoadAsync(
@@ -208,8 +203,12 @@ namespace IwoBridge.Ews
             foreach (IReadOnlyList<string> batch in Batching.Chunk(masterItemIds, GetItemBatchSize))
             {
                 List<ItemId> ids = batch.Select(id => new ItemId(id)).ToList();
-                ServiceResponseCollection<GetItemResponse> responses = await RunExclusiveAsync(
-                    service => service.BindToItems(ids, propertySet), cancellationToken).ConfigureAwait(false);
+                ServiceResponseCollection<GetItemResponse> responses = await RunExclusiveAsync(service =>
+                {
+                    ServiceResponseCollection<GetItemResponse> read = service.BindToItems(ids, propertySet);
+                    EwsErrorMapper.RequireStoreAvailable(read);
+                    return read;
+                }, cancellationToken).ConfigureAwait(false);
 
                 // Ответы EWS идут в порядке запроса.
                 int count = Math.Min(responses.Count, batch.Count);

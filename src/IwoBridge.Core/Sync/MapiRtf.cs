@@ -18,6 +18,7 @@ namespace IwoBridge.Core.Sync
         private const uint Lzfu = 0x75465A4C;         // «LZFu»
         private static readonly byte[] PictMarker = Encoding.ASCII.GetBytes("\\pict");
         private static readonly byte[] ObjMarker = Encoding.ASCII.GetBytes("\\objdata");
+        private static readonly byte[] AttachmentMarker = Encoding.ASCII.GetBytes("\\objattph");
 
         // Начальный словарь LZFu, как у POI/MSGReader (реальные MSG/Outlook). «207 байт» в части пересказов спецификации
         // не совпадает с этой строкой — длина сида задаёт write-offset словаря.
@@ -68,13 +69,13 @@ namespace IwoBridge.Core.Sync
                 return false;
             }
 
-            if (TryGetDocument(value, out byte[] document))
+            // При наличии текста сжатое значение уходит как есть. Распаковка нужна только для поиска картинок в пустом описании.
+            if (!string.IsNullOrWhiteSpace(body))
             {
-                return (body ?? string.Empty).Trim().Length > 0 || HasPicture(document);
+                return LooksLikeRtf(value) || IsCompressedValue(value);
             }
 
-            // Распаковка не вышла (другой порядок бит у части клиентов) — не теряем оформление, если есть текст.
-            return IsCompressedValue(value) && (body ?? string.Empty).Trim().Length > 0;
+            return TryGetDocument(value, out byte[] document) && (HasPicture(document) || HasAttachmentPlaceholder(document));
         }
 
         /// <summary>Вставлена ли в RTF картинка (\pict) или OLE (\objdata). Поиск по байтам, без строки на весь буфер.</summary>
@@ -87,6 +88,9 @@ namespace IwoBridge.Core.Sync
 
             return Contains(rtf, PictMarker) || Contains(rtf, ObjMarker);
         }
+
+        /// <summary>Outlook хранит часть встроенных объектов отдельно от RTF, оставляя в теле ссылку на вложение.</summary>
+        public static bool HasAttachmentPlaceholder(byte[] rtf) => Contains(rtf, AttachmentMarker);
 
         /// <summary>RTF (байты документа) в значение свойства <c>PR_RTF_COMPRESSED</c> без сжатия.</summary>
         public static byte[] FromRtf(byte[] rtf)

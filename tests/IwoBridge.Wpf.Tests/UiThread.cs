@@ -20,21 +20,26 @@ namespace IwoBridge.Wpf.Tests
     internal static class UiThread
     {
         private static readonly Lazy<Dispatcher> Instance = new Lazy<Dispatcher>(Start, LazyThreadSafetyMode.ExecutionAndPublication);
+        private static readonly object UiTests = new object();
 
         /// <summary>Выполнить действие в потоке окон и дождаться его (исключения пробрасываются в тест).</summary>
         private static Exception? _unhandled;
 
         public static void Run(Func<Task> action)
         {
-            Instance.Value.InvokeAsync(action).Task.Unwrap().GetAwaiter().GetResult();
-            ThrowUnhandled();
+            lock (UiTests)
+            {
+                // Один диспетчер сам по себе не мешает двум async-тестам пересекаться на await и менять общие ресурсы.
+                Instance.Value.InvokeAsync(action).Task.Unwrap().GetAwaiter().GetResult();
+                ThrowUnhandled();
+            }
         }
 
-        public static void Run(Action action)
+        public static void Run(Action action) => Run(() =>
         {
-            Instance.Value.InvokeAsync(action).Task.GetAwaiter().GetResult();
-            ThrowUnhandled();
-        }
+            action();
+            return Task.CompletedTask;
+        });
 
         /// <summary>
         /// Необработанная ошибка в потоке окон (например, в обработчике Loaded) — провал теста, а не модальное окно
@@ -56,7 +61,7 @@ namespace IwoBridge.Wpf.Tests
             {
                 try
                 {
-                    var app = new IwoBridge.Wpf.App();
+                    var app = new IwoBridge.Wpf.App(resourcesOnly: true);
                     app.InitializeComponent();
                     app.ShutdownMode = ShutdownMode.OnExplicitShutdown;
                     app.DispatcherUnhandledException += (_, e) =>
@@ -87,6 +92,7 @@ namespace IwoBridge.Wpf.Tests
             // вешает процесс тестов.
             return ready.Task.GetAwaiter().GetResult();
         }
+
     }
 
     /// <summary>Сборщик ошибок привязок данных (опечатка в имени свойства в XAML видна только так).</summary>

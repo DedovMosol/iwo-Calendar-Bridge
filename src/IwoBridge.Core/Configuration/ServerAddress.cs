@@ -34,7 +34,7 @@ namespace IwoBridge.Core.Configuration
         private const string EwsFolder = "/EWS";
 
         private const string NotAnAddress =
-            "Не похоже на адрес сервера. Пример: mail.example.ru, 10.0.0.5, [fd00::5] или https://mail.example.ru/EWS/Exchange.asmx.";
+            "Не похоже на адрес сервера. Пример: mail.example.test, 192.0.2.5, [2001:db8::5] или https://mail.example.test/EWS/Exchange.asmx.";
 
         /// <summary>
         /// Разбирает ввод. При ошибке возвращает false и понятное описание (без повторения введённого значения).

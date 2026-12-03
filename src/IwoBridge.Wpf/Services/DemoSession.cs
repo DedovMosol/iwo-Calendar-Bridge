@@ -68,6 +68,8 @@ namespace IwoBridge.Wpf.Services
 
         public bool NeedsAttention(Exception exception) => false;
 
+        public bool IsInternalServerError(Exception exception) => false;
+
         public UserMessage Describe(Exception exception)
         {
             return ErrorMessages.For(Core.Errors.OperationErrorKind.Unknown, exception?.Message);

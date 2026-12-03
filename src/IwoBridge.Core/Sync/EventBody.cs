@@ -32,7 +32,16 @@ namespace IwoBridge.Core.Sync
                 || StartsWithTag(t, "table")
                 || StartsWithTag(t, "font")
                 || StartsWithTag(t, "body")
-                || StartsWithTag(t, "img");
+                || StartsWithTag(t, "img")
+                || StartsWithTag(t, "strong")
+                || StartsWithTag(t, "em")
+                || StartsWithTag(t, "b")
+                || StartsWithTag(t, "i")
+                || StartsWithTag(t, "u")
+                || StartsWithTag(t, "a")
+                || StartsWithTag(t, "ul")
+                || StartsWithTag(t, "ol")
+                || StartsWithTag(t, "li");
         }
 
         /// <summary>Текст для item:Body календаря: теги убраны, переносы из br/p/div сохранены.</summary>
@@ -107,12 +116,10 @@ namespace IwoBridge.Core.Sync
 
         private static bool StartsWithTag(string text, string name)
         {
-            if (text.Length < name.Length + 1 || text[0] != '<')
-            {
-                return false;
-            }
-
-            return text.Substring(1, name.Length).Equals(name, StringComparison.OrdinalIgnoreCase);
+            int end = 1 + name.Length;
+            return text.Length > end && text[0] == '<'
+                && string.Compare(text, 1, name, 0, name.Length, StringComparison.OrdinalIgnoreCase) == 0
+                && (text[end] == '>' || text[end] == '/' || char.IsWhiteSpace(text[end]));
         }
     }
 }

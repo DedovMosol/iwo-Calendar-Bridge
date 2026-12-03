@@ -1,4 +1,4 @@
-using System;
+using IwoBridge.Core.Sync;
 using Microsoft.Exchange.WebServices.Data;
 
 namespace IwoBridge.Ews
@@ -9,13 +9,16 @@ namespace IwoBridge.Ews
     /// </summary>
     internal static class BridgeExtendedProperties
     {
-        private static readonly Guid PropertySetId = new Guid("8E2B2E7A-0D2A-4E6E-9E8C-9C2B1A7F3D10");
+        private static readonly System.Guid PropertySetId = BridgeCopyProperties.PropertySetId;
 
         public static readonly ExtendedPropertyDefinition SourceId =
-            new ExtendedPropertyDefinition(PropertySetId, "IwoBridgeSourceId", MapiPropertyType.String);
+            new ExtendedPropertyDefinition(PropertySetId, BridgeCopyProperties.SourceId, MapiPropertyType.String);
 
         public static readonly ExtendedPropertyDefinition ContentHash =
-            new ExtendedPropertyDefinition(PropertySetId, "IwoBridgeContentHash", MapiPropertyType.String);
+            new ExtendedPropertyDefinition(PropertySetId, BridgeCopyProperties.ContentHash, MapiPropertyType.String);
+
+        public static readonly ExtendedPropertyDefinition SourceFolder =
+            new ExtendedPropertyDefinition(PropertySetId, BridgeCopyProperties.SourceFolder, MapiPropertyType.String);
 
         public static readonly ExtendedPropertyDefinition JobId =
             new ExtendedPropertyDefinition(PropertySetId, "IwoBridgeJobId", MapiPropertyType.String);

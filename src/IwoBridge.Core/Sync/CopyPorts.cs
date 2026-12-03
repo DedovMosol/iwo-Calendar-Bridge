@@ -125,4 +125,12 @@ namespace IwoBridge.Core.Sync
         /// <summary>Удалить копию (в «Удалённые», без отмен участникам).</summary>
         Task DeleteAsync(string copyItemId, CancellationToken cancellationToken);
     }
+
+    /// <summary>Приёмник, проверяющий прежнюю копию до записи замены и ещё раз перед удалением.</summary>
+    public interface IRecreatingCopyTarget : ICopyTarget
+    {
+        Task<IReadOnlyList<string>> RecreateAsync(string copyItemId, SourceItem item,
+            IReadOnlyList<AttachmentContent> attachments, DateTime windowStartUtc,
+            IReadOnlyDictionary<long, IReadOnlyList<AttachmentContent>> occurrenceAttachments, CancellationToken cancellationToken);
+    }
 }

@@ -216,6 +216,28 @@ namespace IwoBridge.Wpf.Tests
         }
 
         [Fact]
+        public void HistoryWindow_LargeDetailsStayBounded_WhileTotalsIncludeEvictedRecords()
+        {
+            const int runs = 160;
+            var log = new MemoryOperationLog();
+            using (var history = new HistoryViewModel(log, new FakeDialogs()))
+            {
+                for (int i = 0; i < runs; i++)
+                {
+                    log.Record(new OperationRecord(OperationKind.AutoCopy, DateTime.UtcNow, DateTime.UtcNow,
+                        OperationOutcome.Problem, null, "box@example.test", "всё время", 0, 0, 0, 20, "сбой",
+                        Enumerable.Range(0, 20).Select(n => new string((char)('а' + n), 3000))));
+                }
+
+                Assert.NotEmpty(history.Rows);
+                Assert.True(history.Rows.Count < runs);
+                Assert.InRange(history.Rows.Sum(r => r.DetailCharacters), 1, HistoryViewModel.MaxDetailCharacters);
+                Assert.Contains("операций " + RussianText.Number(runs), history.Summary);
+                Assert.Contains("не удалось " + RussianText.Number(runs * 20), history.Summary);
+            }
+        }
+
+        [Fact]
         public void HistoryWindow_DefaultSize_ColumnsFit_DetailsOfNewest_NoBindingErrors()
         {
             UiThread.Run(async () =>

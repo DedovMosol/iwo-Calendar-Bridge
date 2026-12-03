@@ -137,6 +137,44 @@ namespace IwoBridge.Core.Tests
         }
 
         [Fact]
+        public void DuplicateCopies_KeepPreviousCompleteCopyInsteadOfUnfinishedReplacement()
+        {
+            SyncPlan plan = Plan(new[] { Source("a", Day(5), "h3") },
+                Copy("a-incomplete", "a", Day(5), BridgeCopy.IncompleteStamp),
+                Copy("z-complete", "a", Day(5), "h2"));
+
+            Assert.Equal("z-complete", plan.Actions.Single(a => a.Kind == SyncActionKind.Update).Copy!.ItemId);
+            Assert.Equal("a-incomplete", plan.Actions.Single(a => a.Kind == SyncActionKind.Delete).Copy!.ItemId);
+        }
+
+        [Fact]
+        public void DuplicateSeries_KeepsTheMasterEvenIfASingleItemHasTheCurrentStamp()
+        {
+            SyncPlan plan = Plan(new[] { Source("series", Day(5), "current", ItemKind.RecurringMaster) },
+                Copy("single", "series", Day(5), "current"),
+                Copy("master", "series", Day(5), "older", ItemKind.RecurringMaster));
+
+            Assert.Equal("single", Assert.Single(plan.Actions, a => a.Reason == SyncReason.DuplicateCopy).Copy!.ItemId);
+            Assert.Equal("master", Assert.Single(plan.Actions, a => a.Kind == SyncActionKind.Update).Copy!.ItemId);
+            Assert.DoesNotContain(plan.Actions, a => a.Kind == SyncActionKind.Create || a.Kind == SyncActionKind.Recreate);
+        }
+
+        [Fact]
+        public void IncompleteSource_DoesNotCleanDuplicateSeriesUntilConfirmed()
+        {
+            var source = new SourceSnapshot(new[] { Source("series", Day(5), "current", ItemKind.RecurringMaster) },
+                isComplete: false, "неполный снимок");
+            SyncPlan plan = SyncPlanner.Plan(From, To, source, new[]
+            {
+                Copy("complete", "series", Day(5), "current", ItemKind.RecurringMaster),
+                Copy("unfinished", "series", Day(5), BridgeCopy.IncompleteStamp, ItemKind.RecurringMaster),
+            });
+
+            Assert.Empty(plan.Actions);
+            Assert.Equal("неполный снимок", plan.DeletesSuppressedReason);
+        }
+
+        [Fact]
         public void IncompleteSource_NoDeletes_CreatesAndUpdatesKept()
         {
             var source = new SourceSnapshot(new[] { Source("a", Day(5), "h2"), Source("n", Day(7)) }, isComplete: false, "обрыв связи");
@@ -305,7 +343,7 @@ namespace IwoBridge.Core.Tests
         private static SourceEvent Source(string id, DateTime start, string hash = "h", ItemKind kind = ItemKind.Single) =>
             new SourceEvent(id, kind, start, start.AddHours(1), hash);
 
-        private static BridgeCopy Copy(string itemId, string sourceId, DateTime start, string? hash) =>
-            new BridgeCopy(itemId, sourceId, ItemKind.Single, start, start.AddHours(1), hash);
+        private static BridgeCopy Copy(string itemId, string sourceId, DateTime start, string? hash, ItemKind kind = ItemKind.Single) =>
+            new BridgeCopy(itemId, sourceId, kind, start, start.AddHours(1), hash);
     }
 }

@@ -37,6 +37,8 @@ namespace IwoBridge.Core.Errors
                 case OperationErrorKind.SchemaError:
                 case OperationErrorKind.CertificatePinMismatch:
                 case OperationErrorKind.TlsNegotiationFailed:
+                case OperationErrorKind.ServerInternalError:
+                case OperationErrorKind.StoreResourceLimit:
                 case OperationErrorKind.Unknown:
                     return ErrorCategory.Permanent;
 
@@ -71,6 +73,7 @@ namespace IwoBridge.Core.Errors
                 case OperationErrorKind.EndpointNotFound:
                 case OperationErrorKind.CertificatePinMismatch:
                 case OperationErrorKind.TlsNegotiationFailed:
+                case OperationErrorKind.StoreResourceLimit:
                     return true;
                 default:
                     return false;
@@ -93,6 +96,8 @@ namespace IwoBridge.Core.Errors
                 case OperationErrorKind.EndpointNotFound:
                 case OperationErrorKind.CertificatePinMismatch:
                 case OperationErrorKind.TlsNegotiationFailed:
+                case OperationErrorKind.StoreResourceLimit:
+                case OperationErrorKind.ServerInternalError:
                 case OperationErrorKind.QuotaExceeded:
                 case OperationErrorKind.ConnectionReset:
                 case OperationErrorKind.Timeout:

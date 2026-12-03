@@ -120,6 +120,16 @@ namespace IwoBridge.Core.Cleanup
                 }
 
                 BatchDeleteOutcome outcome = CompletenessGuard.EvaluateBatchDelete(results, batch.Count);
+                foreach (DeleteResult result in results)
+                {
+                    if (result.StopReason is Exception stop)
+                    {
+                        int accounted = removed + outcome.RemovedCount;
+                        return BatchDeleteOutcome.Failure(
+                            $"Учтено до остановки: {accounted}. Сервер остановил обработку. Остальные пакеты не отправлены.", accounted, stop);
+                    }
+                }
+
                 if (!outcome.IsSuccess && results.Count != batch.Count)
                 {
                     // Исходы не сопоставить с элементами — что удалено, неизвестно: остановка.

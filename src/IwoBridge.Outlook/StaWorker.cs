@@ -27,6 +27,8 @@ namespace IwoBridge.Outlook
         private readonly BlockingCollection<Action> _queue = new BlockingCollection<Action>();
         private readonly Thread _thread;
         private int _broken;
+        private int _disposed;
+        private int _writing;
 
         // Сторож вызова, который выполняется сейчас (только в потоке исполнителя): Touch продлевает его срок.
         private Timer? _running;
@@ -45,11 +47,22 @@ namespace IwoBridge.Outlook
         /// <summary>Поток ещё жив (зависший вызов не вернулся или очередь не разобрана).</summary>
         public bool IsAlive => _thread.IsAlive;
 
+        // После таймаута записи результат неизвестен. Новый поток не должен читать старый снимок, пока она ещё идёт.
+        public bool IsWriting => Volatile.Read(ref _writing) != 0;
+
         /// <summary>
         /// Объект Outlook этого потока. Принадлежит его апартаменту: читается и меняется только в вызовах этого
         /// исполнителя — зависший поток и его замена не делят один объект.
         /// </summary>
         public object? App { get; set; }
+
+        // Вызывается только в STA, которому принадлежит объект Outlook.
+        public void ReleaseApplication()
+        {
+            object? app = App;
+            App = null;
+            Com.Release(app);
+        }
 
         /// <summary>
         /// Вызов идёт и продвигается (прочитан очередной элемент): срок сторожа отсчитывается заново. Долгое чтение
@@ -78,7 +91,7 @@ namespace IwoBridge.Outlook
             }
         }
 
-        public Task<T> RunAsync<T>(Func<T> work, TimeSpan timeout, CancellationToken cancellationToken)
+        public Task<T> RunAsync<T>(Func<T> work, TimeSpan timeout, CancellationToken cancellationToken, bool writing = false)
         {
             var done = new TaskCompletionSource<T>(TaskCreationOptions.RunContinuationsAsynchronously);
             if (cancellationToken.IsCancellationRequested)
@@ -117,16 +130,21 @@ namespace IwoBridge.Outlook
             {
                 _queue.Add(() =>
                 {
-                    if (done.Task.IsCompleted)
+                    if (writing)
                     {
-                        return; // отменено или вышел срок, пока ждало в очереди
+                        Volatile.Write(ref _writing, 1);
                     }
 
-                    Rearm(watchdog, timeout);
-                    _running = watchdog;
-                    _runningTimeout = timeout;
                     try
                     {
+                        if (done.Task.IsCompleted)
+                        {
+                            return; // отменено или вышел срок, пока ждало в очереди
+                        }
+
+                        Rearm(watchdog, timeout);
+                        _running = watchdog;
+                        _runningTimeout = timeout;
                         done.TrySetResult(work());
                     }
 #pragma warning disable CA1031 // Исключение доставляется вызывающему через задачу.
@@ -138,6 +156,10 @@ namespace IwoBridge.Outlook
                     finally
                     {
                         _running = null;
+                        if (writing)
+                        {
+                            Volatile.Write(ref _writing, 0);
+                        }
                     }
                 });
             }
@@ -151,7 +173,10 @@ namespace IwoBridge.Outlook
 
         public void Dispose()
         {
-            _queue.CompleteAdding();
+            if (Interlocked.Exchange(ref _disposed, 1) == 0)
+            {
+                _queue.CompleteAdding();
+            }
         }
 
         private void Loop()
@@ -167,8 +192,15 @@ namespace IwoBridge.Outlook
             }
             finally
             {
-                MessageFilter.Revoke();
-                _queue.Dispose();
+                try
+                {
+                    ReleaseApplication();
+                }
+                finally
+                {
+                    MessageFilter.Revoke();
+                    _queue.Dispose();
+                }
             }
         }
 
@@ -222,14 +254,14 @@ namespace IwoBridge.Outlook
     internal static class Com
     {
         /// <summary>
-        /// Освободить RCW сразу, не дожидаясь сборщика мусора: в режиме «онлайн» Exchange ограничивает число открытых
-        /// объектов (около 250), и программа, работающая неделями, не должна их копить.
+        /// Снять ровно одну ссылку, полученную от COM. Один RCW может использоваться несколькими получателями;
+        /// FinalRelease обнулил бы и чужие ссылки. Локальные псевдонимы и заимствованные объекты сюда не передаются.
         /// </summary>
         public static void Release(object? com)
         {
             if (com != null && Marshal.IsComObject(com))
             {
-                Marshal.FinalReleaseComObject(com);
+                Marshal.ReleaseComObject(com);
             }
         }
     }

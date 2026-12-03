@@ -25,18 +25,7 @@ namespace IwoBridge.Wpf.ViewModels
                 : record.Outcome == OperationOutcome.Cancelled ? "Остановлено"
                 : "Есть проблемы";
             Duration = OperationRecordText.Duration(record.Duration);
-            Details = string.Join(
-                Environment.NewLine,
-                new[]
-                {
-                    Operation + ", " + started.ToString("dd.MM.yyyy HH:mm:ss", CultureInfo.InvariantCulture) + " (" + Duration + ")",
-                    Route,
-                    record.Period,
-                    record.Title,
-                }
-                    .Where(s => !string.IsNullOrWhiteSpace(s))
-                    .Concat(record.Details.Count == 0 ? Array.Empty<string>() : new[] { string.Empty })
-                    .Concat(record.Details));
+            DetailCharacters = (long)Route.Length + record.Period.Length + record.Title.Length + record.Details.Sum(line => (long)line.Length);
         }
 
         internal OperationRecord Record { get; }
@@ -66,7 +55,17 @@ namespace IwoBridge.Wpf.ViewModels
         public string Title => Record.Title;
 
         /// <summary>Всё о записи — для панели подробностей и копирования в буфер обмена.</summary>
-        public string Details { get; }
+        public string Details => string.Join(Environment.NewLine, new[]
+        {
+            Operation + ", " + Record.StartedUtc.ToLocalTime().ToString("dd.MM.yyyy HH:mm:ss", CultureInfo.InvariantCulture) + " (" + Duration + ")",
+            Route,
+            Record.Period,
+            Record.Title,
+        }.Where(s => !string.IsNullOrWhiteSpace(s))
+            .Concat(Record.Details.Count == 0 ? Array.Empty<string>() : new[] { string.Empty })
+            .Concat(Record.Details));
+
+        internal long DetailCharacters { get; }
     }
 
     /// <summary>
@@ -81,9 +80,13 @@ namespace IwoBridge.Wpf.ViewModels
         private readonly IOperationLog _log;
         private readonly SynchronizationContext? _context;
 
-        // Все прочитанные и добавленные записи, новые первыми: итог за 7 дней считается по ним, а не по показанным строкам
-        // (автокопирование раз в 5 минут даёт за неделю больше двух тысяч записей).
-        private readonly List<OperationRecord> _records = new List<OperationRecord>();
+        internal const int MaxDetailCharacters = 1_000_000;
+
+        // Сводка хранит только числа за неделю, не подробности из уже вытесненных строк.
+        private readonly List<OperationCount> _week = new List<OperationCount>();
+        private DateTime? _firstRecordedUtc;
+        private long _detailCharacters;
+        private volatile bool _disposed;
         private HistoryRow? _selected;
 
         public HistoryViewModel(IOperationLog log, IDialogService dialogs)
@@ -130,34 +133,65 @@ namespace IwoBridge.Wpf.ViewModels
             get
             {
                 DateTime since = DateTime.UtcNow.AddDays(-7);
-                OperationRecord[] week = _records.Where(r => r.StartedUtc >= since).ToArray();
-                DateTime? oldest = _records.Count == 0 ? (DateTime?)null : _records.Min(r => r.StartedUtc);
-                string label = oldest.HasValue && oldest.Value > since
-                    ? "С " + oldest.Value.ToLocalTime().ToString("dd.MM.yyyy HH:mm", CultureInfo.InvariantCulture)
+                long operations = 0, created = 0, updated = 0, deleted = 0, failed = 0, problems = 0;
+                foreach (OperationCount count in _week)
+                {
+                    if (count.StartedUtc < since)
+                    {
+                        continue;
+                    }
+
+                    operations++;
+                    created += count.Created;
+                    updated += count.Updated;
+                    deleted += count.Deleted;
+                    failed += count.Failed;
+                    problems += count.IsProblem ? 1 : 0;
+                }
+
+                string label = _firstRecordedUtc is DateTime first && first > since
+                    ? "С " + first.ToLocalTime().ToString("dd.MM.yyyy HH:mm", CultureInfo.InvariantCulture)
                     : "За 7 дней";
-                return label + ": операций " + RussianText.Number(week.Length)
-                    + ", создано " + RussianText.Number(week.Sum(r => r.Created))
-                    + ", перезаписано " + RussianText.Number(week.Sum(r => r.Updated))
-                    + ", удалено " + RussianText.Number(week.Sum(r => r.Deleted))
-                    + ", не удалось " + RussianText.Number(week.Sum(r => r.Failed))
-                    + ", с проблемами " + RussianText.Number(week.Count(r => r.Outcome == OperationOutcome.Problem)) + ".";
+                return label + ": операций " + Number(operations)
+                    + ", создано " + Number(created) + ", перезаписано " + Number(updated)
+                    + ", удалено " + Number(deleted) + ", не удалось " + Number(failed)
+                    + ", с проблемами " + Number(problems) + ".";
             }
         }
 
         /// <summary>Окно закрыли — модель больше не слушает журнал (журнал живёт дольше окна).</summary>
         public void Dispose()
         {
+            _disposed = true;
             _log.Recorded -= OnRecorded;
         }
 
+        private static string Number(long value) => value.ToString("N0", RussianText.Culture);
+
         private void Reload()
         {
-            _records.Clear();
-            _records.AddRange(_log.Recent(int.MaxValue));
+            _week.Clear();
+            _firstRecordedUtc = null;
+            _detailCharacters = 0;
             Rows.Clear();
-            foreach (OperationRecord record in _records.Take(MaxRows))
+            DateTime since = DateTime.UtcNow.AddDays(-7);
+            bool canShowMore = true;
+            foreach (OperationRecord record in _log.Recent(int.MaxValue))
             {
-                Rows.Add(new HistoryRow(record));
+                Count(record, since);
+                if (canShowMore && Rows.Count < MaxRows)
+                {
+                    var row = new HistoryRow(record);
+                    if (Rows.Count == 0 || _detailCharacters + row.DetailCharacters <= MaxDetailCharacters)
+                    {
+                        Rows.Add(row);
+                        _detailCharacters += row.DetailCharacters;
+                    }
+                    else
+                    {
+                        canShowMore = false;
+                    }
+                }
             }
 
             Selected = Rows.FirstOrDefault();
@@ -166,6 +200,11 @@ namespace IwoBridge.Wpf.ViewModels
 
         private void OnRecorded(object? sender, OperationRecord record)
         {
+            if (_disposed)
+            {
+                return;
+            }
+
             if (_context != null && SynchronizationContext.Current != _context)
             {
                 _context.Post(_ => Add(record), null);
@@ -177,14 +216,64 @@ namespace IwoBridge.Wpf.ViewModels
 
         private void Add(OperationRecord record)
         {
-            _records.Insert(0, record);
-            Rows.Insert(0, new HistoryRow(record));
-            while (Rows.Count > MaxRows)
+            if (_disposed)
             {
-                Rows.RemoveAt(Rows.Count - 1);
+                return;
+            }
+
+            DateTime since = DateTime.UtcNow.AddDays(-7);
+            _week.RemoveAll(count => count.StartedUtc < since);
+            Count(record, since);
+
+            var current = new HistoryRow(record);
+            Rows.Insert(0, current);
+            _detailCharacters += current.DetailCharacters;
+            while (Rows.Count > MaxRows || (Rows.Count > 1 && _detailCharacters > MaxDetailCharacters))
+            {
+                int last = Rows.Count - 1;
+                HistoryRow evicted = Rows[last];
+                _detailCharacters -= evicted.DetailCharacters;
+                Rows.RemoveAt(last);
+                if (ReferenceEquals(Selected, evicted))
+                {
+                    Selected = current;
+                }
             }
 
             RaiseTotals();
+        }
+
+        private void Count(OperationRecord record, DateTime since)
+        {
+            if (_firstRecordedUtc is null || record.StartedUtc < _firstRecordedUtc.Value)
+            {
+                _firstRecordedUtc = record.StartedUtc;
+            }
+
+            if (record.StartedUtc >= since)
+            {
+                _week.Add(new OperationCount(record));
+            }
+        }
+
+        private readonly struct OperationCount
+        {
+            public OperationCount(OperationRecord record)
+            {
+                StartedUtc = record.StartedUtc;
+                Created = record.Created;
+                Updated = record.Updated;
+                Deleted = record.Deleted;
+                Failed = record.Failed;
+                IsProblem = record.Outcome == OperationOutcome.Problem;
+            }
+
+            public DateTime StartedUtc { get; }
+            public int Created { get; }
+            public int Updated { get; }
+            public int Deleted { get; }
+            public int Failed { get; }
+            public bool IsProblem { get; }
         }
 
         private void RaiseTotals()

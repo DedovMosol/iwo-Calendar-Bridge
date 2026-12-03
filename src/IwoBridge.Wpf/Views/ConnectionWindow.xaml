@@ -50,7 +50,7 @@
                                  AutomationProperties.Name="Сервер" AutomationProperties.AutomationId="ServerBox" />
                         <TextBlock Style="{StaticResource FieldErrorText}" Text="{Binding ServerError}" />
                         <TextBlock Style="{StaticResource HintText}"
-                                   Text="Внутренний или внешний адрес сервера Exchange: имя (mail.example.ru), IP-адрес, с портом через двоеточие или полный адрес EWS из Outlook." />
+                                   Text="Внутренний или внешний адрес сервера Exchange: имя (mail.example.test), IP-адрес, с портом через двоеточие или полный адрес EWS из Outlook." />
                     </StackPanel>
 
                     <Label Grid.Row="1" Content="Ре_зервный сервер" Target="{Binding ElementName=AlternateServerBox}" Padding="0,6,12,0" />

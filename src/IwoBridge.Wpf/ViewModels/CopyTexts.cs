@@ -47,7 +47,7 @@ namespace IwoBridge.Wpf.ViewModels
         {
             if (result.Done == 0)
             {
-                return "Ничего не записано.";
+                return result.Failures.Count == 0 ? "Ничего не записано." : "Нет подтверждённых изменений.";
             }
 
             var parts = new List<string>();
@@ -144,7 +144,7 @@ namespace IwoBridge.Wpf.ViewModels
             return preview.Plan.Actions.Select(action =>
             {
                 SourceItem? item = action.Source != null && preview.SourceItems.TryGetValue(action.SourceId, out SourceItem? found) ? found : null;
-                string subject = item?.Subject ?? action.Copy?.Subject ?? "(без темы)";
+                string subject = item?.Subject ?? action.Source?.Subject ?? action.Copy?.Subject ?? "(без темы)";
                 RecurrenceClip.Write? clip = item == null ? null : RecurrenceClip.ForWrite(item, preview.WindowStartUtc, zone);
                 DateTime start = item?.StartUtc ?? action.Copy!.SpanStartUtc;
                 if (clip != null && clip.Clipped)

@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Globalization;
 using System.Linq;
 using System.Threading.Tasks;
@@ -33,15 +34,22 @@ namespace IwoBridge.Wpf.ViewModels
     public sealed class AutoRunOutcome
     {
         /// <param name="needsAttention">Ошибка, которую исправит только человек (вход, права): расписание приостанавливается.</param>
-        public AutoRunOutcome(string summary, bool isProblem, bool skipped = false, bool needsAttention = false)
+        public AutoRunOutcome(string summary, bool isProblem, bool skipped = false, bool needsAttention = false,
+            bool waitForServerRecovery = false, bool cancelled = false)
         {
             Summary = summary;
             IsProblem = isProblem || needsAttention;
             Skipped = skipped;
             NeedsAttention = needsAttention;
+            WaitForServerRecovery = waitForServerRecovery;
+            Cancelled = cancelled;
         }
 
         public bool NeedsAttention { get; }
+
+        public bool Cancelled { get; }
+
+        public bool WaitForServerRecovery { get; }
 
         /// <summary>Коротко: «создано 2, удалено копий 1» или «нет связи с сервером».</summary>
         public string Summary { get; }
@@ -71,12 +79,15 @@ namespace IwoBridge.Wpf.ViewModels
     {
         internal static readonly TimeSpan FirstDelay = TimeSpan.FromMinutes(1);
         internal static readonly TimeSpan BusyRetry = TimeSpan.FromMinutes(1);
+        internal static readonly TimeSpan ServerRecoveryDelay = TimeSpan.FromMinutes(15);
 
         private readonly IOneShotTimer _timer;
         private readonly IAutostart? _autostart;
         private readonly Func<Task<AutoRunOutcome>> _run;
         private readonly Action _changed;
         private readonly Func<DateTime> _now;
+        private readonly Func<TimeSpan> _elapsed;
+        private bool _disposed;
         private bool _isEnabled;
         private IntervalOption _interval;
         private DateTime? _nextRun;
@@ -88,21 +99,24 @@ namespace IwoBridge.Wpf.ViewModels
         private string? _pausedReason;
         private string? _lastProblem;
         private TimeSpan? _transientBackoff;
+        private TimeSpan? _serverRecoveryUntil;
 
         /// <param name="run">Один автоматический запуск копирования.</param>
         /// <param name="changed">Настройки изменились — сохранить.</param>
         public AutoCopyViewModel(
-            IOneShotTimer timer, IAutostart? autostart, Func<Task<AutoRunOutcome>> run, Action changed, bool enabled, int intervalMinutes, Func<DateTime>? now = null)
+            IOneShotTimer timer, IAutostart? autostart, Func<Task<AutoRunOutcome>> run, Action changed, bool enabled, int intervalMinutes,
+            Func<DateTime>? now = null, Func<TimeSpan>? elapsed = null)
         {
             _timer = timer ?? throw new ArgumentNullException(nameof(timer));
             _autostart = autostart;
             _run = run ?? throw new ArgumentNullException(nameof(run));
             _changed = changed ?? throw new ArgumentNullException(nameof(changed));
             _now = now ?? (() => DateTime.Now);
+            _elapsed = elapsed ?? (() => TimeSpan.FromSeconds((double)Stopwatch.GetTimestamp() / Stopwatch.Frequency));
             Intervals = CopySettings.Intervals.Select(m => new IntervalOption(m)).ToArray();
             _interval = Intervals.FirstOrDefault(i => i.Minutes == intervalMinutes) ?? Intervals.First(i => i.Minutes == 30);
             _timer.Elapsed += OnElapsed;
-            RunNowCommand = new AsyncCommand(() => RunAsync(manual: true), () => _isEnabled && !_isRunning && _pausedReason is null);
+            RunNowCommand = new AsyncCommand(() => RunAsync(manual: true), CanRunNow);
             if (enabled)
             {
                 _isEnabled = true;
@@ -118,6 +132,9 @@ namespace IwoBridge.Wpf.ViewModels
 
         public IReadOnlyList<IntervalOption> Intervals { get; }
 
+        // Запуск, ожидающий Outlook, не получает снова разрешение, если расписание успели выключить и включить.
+        internal int ScheduleRevision { get; private set; }
+
         /// <summary>Скопировать сейчас, не дожидаясь расписания (меню значка в области уведомлений).</summary>
         public AsyncCommand RunNowCommand { get; }
 
@@ -126,13 +143,15 @@ namespace IwoBridge.Wpf.ViewModels
             get => _isEnabled;
             set
             {
-                if (!SetProperty(ref _isEnabled, value))
+                if (_disposed || !SetProperty(ref _isEnabled, value))
                 {
                     return;
                 }
 
+                ScheduleRevision++;
                 _pausedReason = null;
                 _lastProblem = null;
+                _transientBackoff = null;
                 if (value)
                 {
                     Arm(FirstDelay);
@@ -230,8 +249,8 @@ namespace IwoBridge.Wpf.ViewModels
 
                 if (_pausedReason != null)
                 {
-                    return "Автокопирование приостановлено: " + _pausedReason
-                        + ". Исправьте подключение (кнопка «Учётные записи…» вверху окна) — копирование продолжится само.";
+                    return "Автокопирование приостановлено: " + _pausedReason.TrimEnd('.')
+                        + ". Устраните причину, затем включите расписание снова или сохраните исправленное подключение.";
                 }
 
                 var parts = new List<string>();
@@ -276,8 +295,15 @@ namespace IwoBridge.Wpf.ViewModels
 
         public void Dispose()
         {
+            if (_disposed)
+            {
+                return;
+            }
+
+            _disposed = true;
             _timer.Elapsed -= OnElapsed;
             _timer.Dispose();
+            RunNowCommand.RaiseCanExecuteChanged();
         }
 
         /// <summary>
@@ -310,6 +336,58 @@ namespace IwoBridge.Wpf.ViewModels
             return due < FirstDelay ? FirstDelay : due;
         }
 
+        private TimeSpan RecoveryRemaining() => _serverRecoveryUntil is TimeSpan deadline ? deadline - _elapsed() : TimeSpan.Zero;
+
+        /// <summary>Ошибка ручного предпросмотра или записи не должна спровоцировать немедленный запрос по расписанию.</summary>
+        internal void ObserveManualFailure(AutoRunOutcome outcome)
+        {
+            if (_disposed || (!outcome.NeedsAttention && !outcome.WaitForServerRecovery))
+            {
+                return;
+            }
+
+            RememberRecovery(outcome);
+            if (!_isEnabled)
+            {
+                return;
+            }
+
+            if (outcome.NeedsAttention)
+            {
+                Pause(outcome.Summary);
+                OnPropertyChanged(nameof(LastIsProblem));
+            }
+            else if (!_isRunning && _pausedReason is null)
+            {
+                // Пауза — нижняя граница, а не повод ускорять уже назначенный запуск.
+                Arm(_nextRun is DateTime next ? next - _now() : FirstDelay);
+            }
+
+            RaiseStatus();
+        }
+
+        private void RememberRecovery(AutoRunOutcome outcome)
+        {
+            if (outcome.WaitForServerRecovery)
+            {
+                _serverRecoveryUntil = _elapsed() + ServerRecoveryDelay;
+            }
+            else if (!outcome.IsProblem && !outcome.Cancelled && !outcome.Skipped)
+            {
+                _serverRecoveryUntil = null;
+            }
+        }
+
+        private void Pause(string reason)
+        {
+            _transientBackoff = null;
+            _pausedReason = reason;
+            _timer.Cancel();
+            _nextRun = null;
+            OnPropertyChanged(nameof(IsPaused));
+            RunNowCommand.RaiseCanExecuteChanged();
+        }
+
         private async void OnElapsed(object? sender, EventArgs e)
         {
             // async void — только здесь, на границе с таймером; исключения run обрабатывает сам и возвращает итогом.
@@ -318,8 +396,15 @@ namespace IwoBridge.Wpf.ViewModels
 
         private async Task RunAsync(bool manual)
         {
-            if (!_isEnabled || _isRunning || _pausedReason != null)
+            if (!CanRunNow())
             {
+                return;
+            }
+
+            TimeSpan remaining = RecoveryRemaining();
+            if (!manual && remaining > TimeSpan.Zero)
+            {
+                Arm(remaining);
                 return;
             }
 
@@ -343,6 +428,19 @@ namespace IwoBridge.Wpf.ViewModels
                 IsRunning = false;
             }
 
+            // Пока шёл запрос, пользователь мог выключить расписание или закрыть окно. Срок паузы
+            // запоминаем и при выключенном расписании, чтобы включение не запустило запрос раньше срока.
+            if (_disposed)
+            {
+                return;
+            }
+
+            RememberRecovery(outcome);
+            if (!_isEnabled)
+            {
+                return;
+            }
+
             if (outcome.Skipped)
             {
                 Arm(BusyRetry);
@@ -358,19 +456,18 @@ namespace IwoBridge.Wpf.ViewModels
                 _lastIsProblem = outcome.IsProblem;
                 if (outcome.NeedsAttention)
                 {
-                    _transientBackoff = null;
-                    _pausedReason = outcome.Summary; // до правки подключения — без новых попыток входа
-                    OnPropertyChanged(nameof(IsPaused));
+                    Pause(outcome.Summary); // до правки подключения — без новых попыток входа
                 }
-                else if (outcome.IsProblem)
+                else if (outcome.IsProblem && !outcome.WaitForServerRecovery)
                 {
-                    // Сеть сама оживёт: не ждать весь интервал и не долбить каждую секунду — 1, 2, 4 … мин до интервала.
+                    // Для обрыва сети — 1, 2, 4 … мин до интервала. Действующая пауза Exchange остаётся нижней границей.
                     Arm(NextTransientDelay());
                 }
                 else
                 {
                     _transientBackoff = null;
-                    Arm(TimeSpan.FromMinutes(_interval.Minutes));
+                    Arm(outcome.WaitForServerRecovery && _interval.Minutes < ServerRecoveryDelay.TotalMinutes
+                        ? ServerRecoveryDelay : TimeSpan.FromMinutes(_interval.Minutes));
                 }
 
                 OnPropertyChanged(nameof(LastIsProblem));
@@ -402,11 +499,20 @@ namespace IwoBridge.Wpf.ViewModels
             return wait;
         }
 
+        private bool CanRunNow() => !_disposed && _isEnabled && !_isRunning && _pausedReason is null;
+
         private void Arm(TimeSpan due)
         {
-            if (!_isEnabled)
+            if (_disposed || !_isEnabled || _pausedReason != null)
             {
                 return;
+            }
+
+            // Время Windows может измениться; срок восстановления считаем по монотонным часам.
+            TimeSpan remaining = RecoveryRemaining();
+            if (remaining > due)
+            {
+                due = remaining;
             }
 
             _nextRun = _now() + due;

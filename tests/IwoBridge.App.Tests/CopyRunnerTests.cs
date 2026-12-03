@@ -35,6 +35,7 @@ namespace IwoBridge.App.Tests
 
             CopyPreview again = await runner.PreviewAsync(From, To, false, null, CancellationToken.None);
             Assert.True(again.Plan.IsEmpty);
+            Assert.Empty(again.SourceItems); // Без изменений предпросмотру не нужны Body, RTF и метаданные вложений.
             Assert.Equal(3, again.Plan.UnchangedCount);
         }
 
@@ -187,7 +188,9 @@ namespace IwoBridge.App.Tests
 
             Assert.IsType<UnauthorizedAccessException>(result.Fatal);
             Assert.Equal(1, result.Created); // «c» уже не пробовали
-            Assert.Empty(result.Failures);
+            CopyFailure failed = Assert.Single(result.Failures);
+            Assert.Equal("b", failed.Action.SourceId);
+            Assert.Same(result.Fatal, failed.Exception);
         }
 
         [Fact]
@@ -217,7 +220,8 @@ namespace IwoBridge.App.Tests
 
             Assert.IsType<TimeoutException>(result.Fatal);
             Assert.Equal(1, result.Created); // «d» уже не пробовали
-            Assert.Equal("b", Assert.Single(result.Failures).Action.SourceId);
+            Assert.Equal(new[] { "b", "c" }, result.Failures.Select(f => f.Action.SourceId));
+            Assert.Same(result.Fatal, result.Failures[1].Exception);
         }
 
         [Fact]

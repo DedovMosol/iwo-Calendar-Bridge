@@ -36,7 +36,7 @@ namespace IwoBridge.Outlook
     }
 
     /// <summary>
-    /// Работа с Outlook этого компьютера — только чтение. Outlook должен быть запущен: программа подключается
+    /// Работа с Outlook этого компьютера. Outlook должен быть запущен: программа подключается
     /// к уже открытому Outlook и не запускает его сама — иначе он открылся бы скрытно, мог бы спросить профиль или пароль,
     /// и пользователь этого не увидел бы. Все вызовы — в отдельном потоке STA (<see cref="StaWorker"/>).
     ///
@@ -70,6 +70,7 @@ namespace IwoBridge.Outlook
 
         private readonly object _sync = new object();
         private StaWorker _worker = new StaWorker();
+        private bool _disposed;
 
         // Последний зависший поток: пока он жив, второй зависший поток не заводится — вызовы сразу получают ошибку.
         private StaWorker? _hung;
@@ -82,6 +83,12 @@ namespace IwoBridge.Outlook
             exception is InvalidComObjectException
             || exception is OutlookBusyException
             || (exception is COMException com && (com.ErrorCode == CallRejected || Array.IndexOf(Disconnected, com.ErrorCode) >= 0));
+
+        /// <summary>Ошибка всего подключения к Outlook, а не одного события.</summary>
+        public static bool IsConnectionFailure(Exception exception) => IsFatal(exception) || exception is OutlookNotRunningException;
+
+        internal static bool SameFolder(object ns, string first, string second) =>
+            string.Equals(first, second, StringComparison.OrdinalIgnoreCase) || (bool)((dynamic)ns).CompareEntryIDs(first, second);
 
         /// <summary>Установлен ли Outlook на компьютере (без запуска).</summary>
         public static bool IsInstalled => Type.GetTypeFromProgID("Outlook.Application") != null;
@@ -96,10 +103,10 @@ namespace IwoBridge.Outlook
         public Task<IReadOnlyList<OutlookCalendarRef>> ListCalendarsAsync(CancellationToken cancellationToken = default)
         {
             return RunAsync<IReadOnlyList<OutlookCalendarRef>>(
-                ns =>
+                (ns, app) =>
                 {
                     var list = new List<OutlookCalendarRef>();
-                    AddNavigationPane((object)ns, list);
+                    AddNavigationPane((object)ns, app, list);
                     dynamic stores = ns.Stores;
                     try
                     {
@@ -198,27 +205,37 @@ namespace IwoBridge.Outlook
             return new OutlookSource(this, calendar);
         }
 
+        /// <summary>Пара календарей открытого Outlook. Папки проверяются повторно перед доступом к приёмнику.</summary>
+        public ICopyTarget OpenTarget(OutlookCalendarRef calendar, ISourceCalendar source)
+        {
+            if (calendar is null)
+            {
+                throw new ArgumentNullException(nameof(calendar));
+            }
+
+            if (!(source is OutlookSource outlook) || !ReferenceEquals(outlook.Session, this))
+            {
+                throw new ArgumentException("Выберите источник и приёмник из списка календарей Outlook.", nameof(source));
+            }
+
+            return new OutlookCopyTarget(this, outlook.Calendar, calendar);
+        }
+
         public void Dispose()
         {
             StaWorker worker;
             lock (_sync)
             {
+                if (_disposed)
+                {
+                    return;
+                }
+
+                _disposed = true;
                 worker = _worker;
             }
 
-            // Освобождение — в потоке, где объект получен; зависший поток освобождать некому (он занят до конца процесса).
-            if (!worker.IsBroken)
-            {
-                worker.RunAsync(
-                    () =>
-                    {
-                        Forget(worker);
-                        return true;
-                    },
-                    TimeSpan.FromSeconds(5),
-                    CancellationToken.None);
-            }
-
+            // STA сам освобождает объект Outlook после выхода из очереди, даже если сначала пришлось ждать COM.
             worker.Dispose();
         }
 
@@ -226,13 +243,30 @@ namespace IwoBridge.Outlook
         /// Вызов Outlook в потоке STA. Outlook перезапускали — один повтор с новым подключением; поток завис — новый поток
         /// (но не больше одного зависшего сразу: если и прежний ещё не вернулся, Outlook явно не отвечает).
         /// </summary>
-        internal Task<T> RunAsync<T>(Func<dynamic, T> work, CancellationToken cancellationToken)
+        internal Task<T> RunAsync<T>(Func<dynamic, T> work, CancellationToken cancellationToken) =>
+            RunAsync<T>((ns, _) => work((object)ns), cancellationToken);
+
+        internal Task<T> RunWriteAsync<T>(Func<dynamic, T> work, CancellationToken cancellationToken) =>
+            RunAsync<T>((ns, _) => work((object)ns), cancellationToken, writing: true);
+
+        private Task<T> RunAsync<T>(Func<dynamic, object, T> work, CancellationToken cancellationToken, bool writing = false)
         {
             StaWorker worker;
             lock (_sync)
             {
+                if (_disposed)
+                {
+                    return Task.FromException<T>(new ObjectDisposedException(nameof(OutlookSession)));
+                }
+
                 if (_worker.IsBroken)
                 {
+                    if (_worker.IsWriting)
+                    {
+                        return Task.FromException<T>(new TimeoutException(
+                            "Предыдущая запись ещё не вернула управление. Проверьте окна Outlook; не запускайте новый предпросмотр, пока она не завершится."));
+                    }
+
                     if (_hung != null && _hung.IsAlive)
                     {
                         return Task.FromException<T>(new TimeoutException(
@@ -256,14 +290,15 @@ namespace IwoBridge.Outlook
                     {
                         return CallOnce(worker, work);
                     }
-                    catch (COMException ex) when (Array.IndexOf(Disconnected, ex.ErrorCode) >= 0)
+                    catch (Exception ex) when (ex is InvalidComObjectException
+                        || ex is COMException com && Array.IndexOf(Disconnected, com.ErrorCode) >= 0)
                     {
-                        Forget(worker);
-                        return CallOnce(worker, work);
-                    }
-                    catch (InvalidComObjectException)
-                    {
-                        Forget(worker);
+                        worker.ReleaseApplication();
+                        if (writing)
+                        {
+                            throw; // Outlook мог уже сохранить событие: результат сверяется новым предпросмотром.
+                        }
+
                         return CallOnce(worker, work);
                     }
                     catch (COMException ex) when (ex.ErrorCode == CallRejected)
@@ -272,7 +307,8 @@ namespace IwoBridge.Outlook
                     }
                 },
                 CallTimeout,
-                cancellationToken);
+                cancellationToken,
+                writing);
         }
 
         /// <summary>
@@ -291,23 +327,17 @@ namespace IwoBridge.Outlook
             }
         }
 
-        private static T CallOnce<T>(StaWorker worker, Func<dynamic, T> work)
+        private static T CallOnce<T>(StaWorker worker, Func<dynamic, object, T> work)
         {
             dynamic ns = Namespace(worker);
             try
             {
-                return work(ns);
+                return work((object)ns, worker.App!);
             }
             finally
             {
                 Com.Release(ns);
             }
-        }
-
-        private static void Forget(StaWorker worker)
-        {
-            Com.Release(worker.App);
-            worker.App = null;
         }
 
         private static dynamic SharedCalendar(dynamic ns, string owner, out string resolved)
@@ -344,12 +374,12 @@ namespace IwoBridge.Outlook
         /// что отмечен в панели (IsSelected): идентификатор CurrentFolder окна у общих календарей длинный и строкой не
         /// совпадает с идентификатором той же папки в панели (проверено вживую).
         /// </summary>
-        private static void AddNavigationPane(dynamic ns, List<OutlookCalendarRef> list)
+        private static void AddNavigationPane(dynamic ns, dynamic app, List<OutlookCalendarRef> list)
         {
-            dynamic? app = null, explorer = null, pane = null, modules = null, module = null, groups = null;
+            // Application принадлежит STA: ns.Application может вернуть тот же RCW, что сохранён в worker.App.
+            dynamic? explorer = null, pane = null, modules = null, module = null, groups = null;
             try
             {
-                app = ns.Application;
                 explorer = app.ActiveExplorer();
                 if (explorer is null)
                 {
@@ -417,7 +447,6 @@ namespace IwoBridge.Outlook
                 Com.Release(modules);
                 Com.Release(pane);
                 Com.Release(explorer);
-                Com.Release(app);
             }
         }
 
@@ -504,7 +533,7 @@ namespace IwoBridge.Outlook
             string entryId = (string)folder.EntryID;
             for (int i = 0; i < list.Count; i++)
             {
-                if (string.Equals(list[i].EntryId, entryId, StringComparison.OrdinalIgnoreCase) || (bool)ns.CompareEntryIDs(list[i].EntryId, entryId))
+                if (SameFolder((object)ns, list[i].EntryId, entryId))
                 {
                     if (isCurrent && !list[i].IsCurrent)
                     {
